@@ -1,5 +1,5 @@
 r"""
-nitro_tray.py - NitroZone v1.1 Entry Point (WebView2 UI + Dynamic Tray + Win32 OSD Toast).
+nitro_tray.py - NitroZone v2.0 (Native PySide6 Qt UI + QSystemTrayIcon + Win32 OSD Toast).
 """
 import ctypes
 import faulthandler
@@ -11,14 +11,34 @@ import threading
 import time
 import traceback
 
-import pystray
-from PIL import Image, ImageDraw
-import webview
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
 
 import nitroctl as n
 import nitro_toast
+import nitro_widgets as w
 
-VERSION = "1.1"
+VERSION = "2.0"
 DLL_PATH = n.find_dll()
 DATA_DIR = n.DATA_DIR
 _IS_WIN = (os.name == "nt")
@@ -27,13 +47,6 @@ CC_PROCS = ["cc40.exe"]
 CC_CHECK_SECS = 10
 _mutex = None
 _show_evt = None
-
-MODE_META = {
-    "quiet": ("Quiet Mode", "#22c55e", (34, 197, 94), (134, 239, 172)),
-    "ent": ("Entertainment Mode", "#00d4ff", (0, 212, 255), (125, 249, 255)),
-    "perf": ("Performance Mode", "#f59e0b", (245, 158, 11), (253, 224, 71)),
-    "turbo": ("Turbo Mode", "#ff2a6d", (255, 42, 109), (255, 150, 180)),
-}
 
 
 def _k32():
@@ -134,25 +147,18 @@ def on_ac():
     return {0: False, 1: True}.get(s.ACLineStatus)
 
 
-_ICON_CACHE = {}
-
-
-def make_icon(mode="ent"):
-    if mode in _ICON_CACHE:
-        return _ICON_CACHE[mode]
-    _, _, ring, bolt = MODE_META.get(mode, MODE_META["ent"])
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(13, 17, 24), outline=ring, width=5)
-    d.polygon([(36, 12), (20, 36), (32, 36), (26, 52), (44, 28), (32, 28)], fill=bolt)
-    _ICON_CACHE[mode] = img
-    return img
+class SignalBridge(QObject):
+    state_changed = Signal()
+    telemetry_ready = Signal(dict, list)
+    fx_preview = Signal(list)
+    fx_status = Signal(str)
+    log_line = Signal(str)
+    show_window = Signal()
 
 
 class LogCapture:
-    """Captures print() output into a ring buffer for the collapsible Activity Log."""
-    def __init__(self, core):
-        self._core = core
+    def __init__(self, bridge):
+        self._bridge = bridge
         self._lines = []
         self._lock = threading.Lock()
 
@@ -163,8 +169,7 @@ class LogCapture:
             self._lines.append(s)
             if len(self._lines) > 300:
                 self._lines = self._lines[-180:]
-        if "\n" in s:
-            self._core.push_js("window.onLogLine", s)
+        self._bridge.log_line.emit(s)
 
     def flush(self):
         pass
@@ -175,24 +180,22 @@ class LogCapture:
 
 
 class NitroCore:
-    def __init__(self, dll_path, start_hidden=False):
+    def __init__(self, dll_path, bridge, start_hidden=False):
         self.dll_path = dll_path
+        self.bridge = bridge
         self.start_hidden = start_hidden
         self.window_visible = not start_hidden
         self.quitting = False
-        self.win = None
-        self.icon = None
         self.fx = None
         self.h = None
         self.stop_evt = threading.Event()
         self.toast = nitro_toast.ToastManager()
-        self.logger = LogCapture(self)
+        self.logger = LogCapture(bridge)
         sys.stdout = self.logger
 
         self.store = n.load_state()
         self.toast.enabled = bool(self.store["settings"].get("toast_osd", True))
 
-        # Hardware state
         self.kbd_locks = {"fn_lock": True, "win_lock": False, "swap_win_fn": False}
         self.camera_on = True
         self.quiet_hz = False
@@ -201,17 +204,14 @@ class NitroCore:
         self.cur_hz, self.avail_hz = n.get_display_refresh_info()
         self.fx_status = "Hardware: Static"
 
-        # 60-second telemetry history (30 points @ 2s)
         self.history = []
         self._last_led_sent = self._current_led_state()
         self._save_timer = None
-        self._tray_timer = None
-        self._last_icon_mode = None
         self._idle_dimmed = False
 
         try:
             self.h = n.Dchu(self.dll_path)
-            print(f"NitroZone v{VERSION} connected: {self.dll_path}")
+            print(f"NitroZone v{VERSION} (Qt) connected: {self.dll_path}")
             self._sync_hw_toggles()
         except Exception as e:
             print(f"DLL connection error: {e}")
@@ -245,26 +245,12 @@ class NitroCore:
         except Exception as e:
             print("HW toggle sync note:", e)
 
-    # ---------------------------------------------------------------- JS & Tray Sync
-    def push_js(self, fn_name, payload):
-        if not self.window_visible or not self.win or self.quitting:
-            return
-        try:
-            data = json.dumps(payload)
-            self.win.evaluate_js(f"if (typeof {fn_name} === 'function') {fn_name}({data});")
-        except Exception:
-            pass
-
-    def push_full_state(self):
-        self.push_js("window.onStateUpdate", self.get_state_payload())
-
     def schedule_save(self):
         if self._save_timer:
             self._save_timer.cancel()
         self._save_timer = threading.Timer(0.45, self._commit_save)
         self._save_timer.daemon = True
         self._save_timer.start()
-        self.schedule_tray_sync()
 
     def _commit_save(self):
         try:
@@ -272,84 +258,40 @@ class NitroCore:
         except Exception as e:
             print("save_state error:", e)
 
-    def schedule_tray_sync(self):
-        if self._tray_timer:
-            self._tray_timer.cancel()
-        self._tray_timer = threading.Timer(0.25, self._sync_tray)
-        self._tray_timer.daemon = True
-        self._tray_timer.start()
-
-    def _sync_tray(self):
-        ic = self.icon
-        if not ic or self.quitting:
-            return
-        mode = self._ls().get("mode", "ent")
-        if mode != self._last_icon_mode:
-            self._last_icon_mode = mode
-            try:
-                ic.icon = make_icon(mode)
-                ic.title = f"NitroZone v{VERSION} ({mode.title()})"
-            except Exception:
-                pass
-        try:
-            ic.update_menu()
-        except Exception:
-            pass
-
-    def get_state_payload(self):
-        display_rates = [r for r in self.avail_hz if r in (60, 120, 144, 165, 240)] or self.avail_hz[:2]
-        return {
-            "version": VERSION,
-            "connected": self.h is not None,
-            "store": self.store,
-            "hw": {
-                "kbd_locks": self.kbd_locks,
-                "camera": self.camera_on,
-                "quiet_hz": self.quiet_hz,
-                "gpu_mux": self.gpu_mux,
-                "cur_hz": self.cur_hz,
-                "avail_hz": display_rates,
-                "autostart": self.autostart_on,
-            },
-            "fx_status": self.fx_status,
-            "history": self.history[-30:],
-            "log": self.logger.dump(),
-        }
-
     # ---------------------------------------------------------------- Actions
     def set_power_mode(self, mode, notify=True):
         ls = self._ls()
         ls["mode"] = mode
-        ls["fan"] = "custom" if mode == "perf" else "auto"
+        ls["fan"] = "auto"  # Performance & all modes cleanly default to Auto fan
         if self.h:
             n.set_mode(self.h, mode)
         if notify:
-            lbl, acc, _, _ = MODE_META.get(mode, MODE_META["ent"])
-            self.toast.show(lbl, f"Fan: {ls['fan'].title()}", acc)
+            lbl, acc, _, _ = w.MODE_META.get(mode, w.MODE_META["ent"])
+            self.toast.show(lbl, "Fan: Auto", acc)
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def set_fan_mode(self, fan, notify=True):
         mode = self._ls().get("mode", "ent")
         if fan == "noiseless" and mode != "ent":
-            return {"ok": False, "msg": "Noiseless fan is only supported in Entertainment mode."}
+            return False, "Noiseless fan is only supported in Entertainment mode."
         if fan == "custom" and mode not in ("ent", "perf"):
-            return {"ok": False, "msg": "Custom fan curve is only supported in Entertainment or Performance mode."}
+            return False, "Custom fan curve is only supported in Entertainment or Performance mode."
         self._ls()["fan"] = fan
         if self.h:
             n.set_fan(self.h, fan, mode)
         if notify:
-            _, acc, _, _ = MODE_META.get(mode, MODE_META["ent"])
+            _, acc, _, _ = w.MODE_META.get(mode, w.MODE_META["ent"])
             self.toast.show(f"Fan: {fan.title()}", f"Active in {mode.title()} mode", acc)
         self.schedule_save()
-        self.push_full_state()
-        return {"ok": True}
+        self.bridge.state_changed.emit()
+        return True, ""
 
     def set_charge(self, what, start=70, stop=80, notify=True):
         if what == "limit":
             start, stop = int(start), int(stop)
             if start >= stop:
-                return {"ok": False, "msg": "Start % must be below Stop %."}
+                return False, "Start % must be lower than Stop %."
             self._ls()["charge"] = {"what": "limit", "start": start, "stop": stop}
             if self.h:
                 n.charge_set(self.h, "limit", start, stop)
@@ -362,8 +304,8 @@ class NitroCore:
             if notify:
                 self.toast.show("Battery Full Charge", "Charging up to 100%", "#f59e0b")
         self.schedule_save()
-        self.push_full_state()
-        return {"ok": True}
+        self.bridge.state_changed.emit()
+        return True, ""
 
     def read_charge_hw(self):
         if self.h:
@@ -372,24 +314,21 @@ class NitroCore:
                 self._ls()["charge"] = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
             else:
                 self._ls()["charge"] = {"what": "full"}
-            self.push_full_state()
-        return self._ls()["charge"]
+            self.bridge.state_changed.emit()
 
     def switch_gpu_mux(self, target):
         if not self.h:
-            return {"ok": False, "msg": "DLL not connected."}
+            return False
         ok = n.set_gpu_mux(self.h, target)
         if ok:
             subprocess.Popen(["shutdown", "/r", "/t", "2", "/c", "NitroZone: Applying GPU MUX Switch"])
-        return {"ok": ok}
+        return ok
 
     def set_refresh(self, hz):
         if n.set_refresh_rate(int(hz)):
             self.cur_hz = int(hz)
             self.toast.show(f"Display: {hz} Hz", "Panel refresh rate updated", "#00d4ff")
-            self.push_full_state()
-            return True
-        return False
+            self.bridge.state_changed.emit()
 
     def toggle_kbd_lock(self, key):
         self.kbd_locks[key] = not self.kbd_locks[key]
@@ -398,41 +337,40 @@ class NitroCore:
         names = {"win_lock": "Win-Key Lock", "fn_lock": "Fn-Key Lock", "swap_win_fn": "Swap Win-Fn"}
         st = "ON" if self.kbd_locks[key] else "OFF"
         self.toast.show(f"{names[key]}: {st}", "Hardware keyboard switch", "#f59e0b" if self.kbd_locks[key] else "#94a3b8")
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def toggle_camera(self):
         self.camera_on = not self.camera_on
         if self.h:
             n.set_camera(self.h, self.camera_on)
         self.toast.show(f"Camera: {'ON' if self.camera_on else 'OFF'}", "Hardware privacy switch", "#22c55e" if self.camera_on else "#ff2a6d")
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def update_setting(self, key, val):
         if key == "autostart":
             ok = n.autostart(bool(val), self.dll_path)
             if ok:
                 self.autostart_on = bool(val)
-            self.push_full_state()
-            return ok
+            self.bridge.state_changed.emit()
+            return
         if key == "quiet_hz":
             self.quiet_hz = bool(val)
             if self.h:
                 n.set_quiet_refresh_saver(self.h, self.quiet_hz)
-            self.push_full_state()
-            return True
+            self.bridge.state_changed.emit()
+            return
         if key == "boot_led":
             self.store["settings"]["boot_led"] = bool(val)
             if self.h:
                 n.set_boot_effect(self.h, bool(val))
             self.schedule_save()
-            self.push_full_state()
-            return True
+            self.bridge.state_changed.emit()
+            return
         self.store["settings"][key] = val
         if key == "toast_osd":
             self.toast.enabled = bool(val)
         self.schedule_save()
-        self.push_full_state()
-        return True
+        self.bridge.state_changed.emit()
 
     # ---------------------------------------------------------------- Lighting & Live FX
     def _ensure_fx(self):
@@ -459,14 +397,16 @@ class NitroCore:
             return False
 
     def _on_fx_preview(self, z1, z2, z3, z4, logo):
-        if not self.window_visible:
+        if not self.window_visible or self._led().get("fx_mode", "off") == "off":
             return
         cols = [f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}" for c in (z1, z2, z3, z4, logo)]
-        self.push_js("window.onFxPreview", cols)
+        self.bridge.fx_preview.emit(cols)
 
     def _on_fx_status(self, txt):
+        if self._led().get("fx_mode", "off") == "off":
+            return
         self.fx_status = txt
-        self.push_js("window.onFxStatus", txt)
+        self.bridge.fx_status.emit(txt)
 
     def _on_fx_fn_sync(self, hw_on, hw_br):
         led = self._led()
@@ -474,8 +414,7 @@ class NitroCore:
         if 1 <= hw_br <= 4:
             led["brightness"] = int(hw_br)
         self.toast.show(f"LEDs: {'ON' if hw_on else 'OFF'}", f"Brightness {led['brightness']}/4 (Fn Key)", "#00d4ff" if hw_on else "#94a3b8")
-        self.schedule_tray_sync()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def _stop_fx_only(self):
         self._led()["fx_mode"] = "off"
@@ -517,8 +456,7 @@ class NitroCore:
             self._stop_fx_only()
         self._apply_hw_led(fade=smooth)
         self.schedule_save()
-        if smooth:
-            self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def set_hw_effect(self, eff):
         led = self._led()
@@ -529,7 +467,7 @@ class NitroCore:
         self._stop_fx_only()
         self._apply_hw_led(fade=(eff == "static"))
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def set_live_fx(self, mode, notify=False):
         led = self._led()
@@ -539,7 +477,7 @@ class NitroCore:
             if notify:
                 self.toast.show("Live FX Stopped", f"Restored {led['effect'].title()}", "#00d4ff")
             self.schedule_save()
-            self.push_full_state()
+            self.bridge.state_changed.emit()
             return
         if not self._ensure_fx():
             return
@@ -560,7 +498,7 @@ class NitroCore:
         if notify:
             self.toast.show(f"Live FX: {mode.replace('_', ' ').title()}", f"Smoothness {self.fx.fps} FPS", "#ff2a6d")
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def toggle_led_power(self, force_state=None, notify=True):
         led = self._led()
@@ -587,7 +525,7 @@ class NitroCore:
         if notify:
             self.toast.show(f"LEDs: {'ON' if target else 'OFF'}", "Keyboard & Back Logo", "#22c55e" if target else "#94a3b8")
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def update_led_param(self, key, val):
         led = self._led()
@@ -631,14 +569,14 @@ class NitroCore:
                 self.fx.fps = fps
                 if self.fx.mode != "off":
                     self.fx_status = f"Live FX: {self.fx.mode.replace('_', ' ').title()} ({fps} FPS)"
-                    self.push_js("window.onFxStatus", self.fx_status)
+                    self.bridge.fx_status.emit(self.fx_status)
         elif key == "sens":
             led["sens"] = round(float(val), 2)
             if self.fx:
                 self.fx.sens = float(val)
         self.schedule_save()
         if key in ("brightness", "white_balance", "smooth_fade"):
-            self.push_full_state()
+            self.bridge.state_changed.emit()
 
     # ---------------------------------------------------------------- Global Profiles & RGB Presets
     def apply_global_profile(self, name):
@@ -658,10 +596,10 @@ class NitroCore:
         elif led.get("smooth_fade", True) and led.get("effect") == "static":
             self._last_led_sent = prev_led
             self._apply_hw_led(fade=True)
-        _, acc, _, _ = MODE_META.get(prof.get("mode", "ent"), MODE_META["ent"])
+        _, acc, _, _ = w.MODE_META.get(prof.get("mode", "ent"), w.MODE_META["ent"])
         self.toast.show(f"Profile: {name}", f"{prof.get('mode','ent').title()} • Fan {prof.get('fan','auto').title()}", acc)
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def save_global_profile(self):
         name = self.store.get("active_profile") or self.store["profile_order"][0]
@@ -669,7 +607,7 @@ class NitroCore:
         self.store["profiles"][name] = json.loads(json.dumps(self._ls()))
         self._commit_save()
         self.toast.show(f"Saved: {name}", "Global profile updated", "#00d4ff")
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def rename_global_profile(self, new_name):
         old = self.store.get("active_profile") or self.store["profile_order"][0]
@@ -681,8 +619,7 @@ class NitroCore:
         self.store["profile_order"][idx] = new_name
         self.store["active_profile"] = new_name
         self._commit_save()
-        self.schedule_tray_sync()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
         return True
 
     def apply_rgb_preset(self, name):
@@ -702,7 +639,7 @@ class NitroCore:
         acc = "#" + led["logo"].lstrip("#")
         self.toast.show(f"RGB Preset: {name}", f"{led.get('effect','static').title()} lighting applied", acc)
         self.schedule_save()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def save_rgb_preset(self):
         name = self.store.get("active_rgb_preset") or self.store["rgb_preset_order"][0]
@@ -710,7 +647,7 @@ class NitroCore:
         self.store["rgb_presets"][name] = json.loads(json.dumps(self._led()))
         self._commit_save()
         self.toast.show(f"RGB Saved: {name}", "Lighting preset updated", "#00d4ff")
-        self.push_full_state()
+        self.bridge.state_changed.emit()
 
     def new_rgb_preset(self, name):
         name = (name or "").strip()[:16]
@@ -720,8 +657,7 @@ class NitroCore:
         self.store["rgb_presets"][name] = json.loads(json.dumps(self._led()))
         self.store["active_rgb_preset"] = name
         self._commit_save()
-        self.schedule_tray_sync()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
         return True
 
     def rename_rgb_preset(self, new_name):
@@ -734,8 +670,7 @@ class NitroCore:
         self.store["rgb_preset_order"][idx] = new_name
         self.store["active_rgb_preset"] = new_name
         self._commit_save()
-        self.schedule_tray_sync()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
         return True
 
     def delete_rgb_preset(self):
@@ -746,52 +681,11 @@ class NitroCore:
         self.store["rgb_preset_order"].remove(cur)
         self.store["active_rgb_preset"] = self.store["rgb_preset_order"][0]
         self._commit_save()
-        self.schedule_tray_sync()
-        self.push_full_state()
+        self.bridge.state_changed.emit()
         return True
 
-    # ---------------------------------------------------------------- Window & Lifecycle
-    def show_window(self):
-        self.window_visible = True
-        if self.win:
-            try:
-                self.win.show()
-                self.win.restore()
-            except Exception:
-                pass
-        self.push_full_state()
-
-    def hide_window(self):
-        self.window_visible = False
-        if self.win:
-            try:
-                self.win.hide()
-            except Exception:
-                pass
-
-    def quit_app(self):
-        self.quitting = True
-        self.stop_evt.set()
-        n.cancel_fade()
-        if self.fx:
-            self.fx.stop()
-        self.toast.stop()
-        if self.icon:
-            try:
-                self.icon.stop()
-            except Exception:
-                pass
-        if self.win:
-            try:
-                self.win.destroy()
-            except Exception:
-                pass
-
-    # ---------------------------------------------------------------- Background Loops
-    def on_webview_ready(self):
-        self.icon = self._build_tray_icon()
-        threading.Thread(target=self.icon.run, daemon=True).start()
-
+    # ---------------------------------------------------------------- Background Threads
+    def start_background(self):
         if self.h:
             def _startup():
                 snap = json.loads(json.dumps(self._ls()))
@@ -807,7 +701,7 @@ class NitroCore:
                 if led.get("on", True) and fx_m != "off":
                     self.set_live_fx(fx_m, notify=False)
                 self._last_led_sent = self._current_led_state()
-                self.push_full_state()
+                self.bridge.state_changed.emit()
             threading.Thread(target=_startup, daemon=True).start()
 
         def _cc_guard():
@@ -817,7 +711,6 @@ class NitroCore:
                 if self.stop_evt.wait(CC_CHECK_SECS):
                     break
         threading.Thread(target=_cc_guard, daemon=True).start()
-
         threading.Thread(target=self._supervisor_loop, daemon=True).start()
 
     def _supervisor_loop(self):
@@ -831,9 +724,8 @@ class NitroCore:
             now_mono = time.monotonic()
 
             if show_requested():
-                self.show_window()
+                self.bridge.show_window.emit()
 
-            # Live telemetry + 60s sparklines ONLY while window is visible (0% CPU in tray)
             if self.window_visible and self.h and (now_mono - last_tele) >= 2.0:
                 last_tele = now_mono
                 try:
@@ -847,13 +739,13 @@ class NitroCore:
                         self.history.append(pt)
                         if len(self.history) > 30:
                             self.history = self.history[-30:]
-                        self.push_js("window.onTelemetry", {"now": pt, "history": self.history})
+                        self.bridge.telemetry_ready.emit(pt, list(self.history))
 
                         changed = False
                         cur_m = self._ls().get("mode", "ent")
                         if s["hw_mode"] and s["hw_mode"] != cur_m and not (cur_m == "turbo" and s["hw_mode"] == "perf"):
                             self._ls()["mode"] = s["hw_mode"]
-                            lbl, acc, _, _ = MODE_META.get(s["hw_mode"], MODE_META["ent"])
+                            lbl, acc, _, _ = w.MODE_META.get(s["hw_mode"], w.MODE_META["ent"])
                             self.toast.show(lbl, "Changed via Fn Hotkey", acc)
                             changed = True
                         if self._led().get("fx_mode", "off") == "off":
@@ -862,8 +754,7 @@ class NitroCore:
                                 self._led()["on"] = hw_led["on"]
                                 changed = True
                         if changed:
-                            self.schedule_tray_sync()
-                            self.push_full_state()
+                            self.bridge.state_changed.emit()
                 except Exception:
                     pass
 
@@ -921,151 +812,933 @@ class NitroCore:
                         cur_m = self._ls().get("mode", "ent")
                         if hw_mode and hw_mode != cur_m and not (cur_m == "turbo" and hw_mode == "perf"):
                             self._ls()["mode"] = hw_mode
-                            lbl, acc, _, _ = MODE_META.get(hw_mode, MODE_META["ent"])
+                            lbl, acc, _, _ = w.MODE_META.get(hw_mode, w.MODE_META["ent"])
                             self.toast.show(lbl, "Changed via Fn Hotkey", acc)
-                            self.schedule_tray_sync()
+                            self.bridge.state_changed.emit()
                     except Exception:
                         pass
 
             self.stop_evt.wait(0.25)
 
-    def _build_tray_icon(self):
-        I = pystray.MenuItem
-        c = self
+    def stop(self):
+        self.quitting = True
+        self.stop_evt.set()
+        n.cancel_fade()
+        if self.fx:
+            self.fx.stop()
+        self.toast.stop()
 
-        def profile_items():
-            return [
-                I(nm, (lambda name: lambda ic, it: c.apply_global_profile(name))(nm),
-                  checked=(lambda name: lambda it: c.store.get("active_profile") == name)(nm), radio=True)
-                for nm in c.store["profile_order"]
-            ]
 
-        def rgb_items():
-            return [
-                I(nm, (lambda name: lambda ic, it: c.apply_rgb_preset(name))(nm),
-                  checked=(lambda name: lambda it: c.store.get("active_rgb_preset") == name)(nm), radio=True)
-                for nm in c.store["rgb_preset_order"]
-            ]
+class NitroWindow(QMainWindow):
+    def __init__(self, core, bridge):
+        super().__init__()
+        self.core = core
+        self.bridge = bridge
+        self.selected_zones = {0, 1, 2, 3, "logo"}
+        self._dark_bar_applied = False
+        self._syncing_ui = False
+        self._last_tray_mode = None
 
-        fx_menu = pystray.Menu(
-            I("Off (Hardware Effect)", lambda ic, it: c.set_live_fx("off", notify=True),
-              checked=lambda it: c._led().get("fx_mode", "off") == "off", radio=True),
-            I("Music EQ", lambda ic, it: c.set_live_fx("music_eq", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "music_eq", radio=True),
-            I("Music Wave", lambda ic, it: c.set_live_fx("music_wave", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "music_wave", radio=True),
-            I("Smooth Wave", lambda ic, it: c.set_live_fx("smooth_wave", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "smooth_wave", radio=True),
-            I("Screen Ambilight", lambda ic, it: c.set_live_fx("ambient", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "ambient", radio=True),
-            I("CPU/GPU Temp", lambda ic, it: c.set_live_fx("temps", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "temps", radio=True),
-            I("Cyberpunk", lambda ic, it: c.set_live_fx("cyberpunk", notify=True),
-              checked=lambda it: c._led().get("fx_mode") == "cyberpunk", radio=True),
+        self.setWindowTitle(f"NitroZone v{VERSION}")
+        self.resize(980, 740)
+        self.setMinimumSize(840, 620)
+        self.setWindowIcon(w.make_tray_icon(core._ls().get("mode", "ent")))
+
+        # Debounce timer for Color Studio drags
+        self._drag_timer = QTimer(self)
+        self._drag_timer.setSingleShot(True)
+        self._drag_timer.setInterval(90)
+        self._drag_timer.timeout.connect(self._flush_drag_color)
+        self._pending_color = None
+
+        self._build_ui()
+        self._build_tray()
+
+        # Connect thread-safe signals
+        bridge.state_changed.connect(self.refresh_all)
+        bridge.telemetry_ready.connect(self.on_telemetry)
+        bridge.fx_preview.connect(self.on_fx_preview)
+        bridge.fx_status.connect(self.on_fx_status)
+        bridge.log_line.connect(self.on_log_line)
+        bridge.show_window.connect(self.bring_to_front)
+
+        self.refresh_all()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.core.window_visible = True
+        if not self._dark_bar_applied:
+            self._dark_bar_applied = True
+            w.apply_dark_titlebar(self)
+
+    def closeEvent(self, event):
+        if self.core.quitting:
+            event.accept()
+        else:
+            event.ignore()
+            self.core.window_visible = False
+            self.hide()
+
+    def bring_to_front(self):
+        self.core.window_visible = True
+        self.show()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.refresh_all()
+
+    def quit_app(self):
+        self.core.stop()
+        self.tray.hide()
+        QApplication.instance().quit()
+
+    # ---------------------------------------------------------------- UI Layout
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("rootBg")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Top Bar
+        top = QFrame()
+        top.setObjectName("topBar")
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(16, 10, 16, 10)
+        tl.setSpacing(10)
+
+        logo = QLabel("⚡")
+        logo.setFixedSize(28, 28)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setStyleSheet(
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #00d4ff,stop:1 #ff2a6d);"
+            "color: #090c12; font-weight: 900; font-size: 14px; border-radius: 8px;"
         )
+        title = QLabel("NITROZONE")
+        title.setStyleSheet("font-size: 15px; font-weight: 800; letter-spacing: 0.8px;")
+        ver = QLabel(f"v{VERSION}")
+        ver.setObjectName("badge")
+        ver.setStyleSheet("color: #94a3b8; border-radius: 10px; padding: 2px 7px;")
 
-        menu = pystray.Menu(
-            I("Open NitroZone", lambda ic, it: c.show_window(), default=True),
-            I("Global Profiles", pystray.Menu(profile_items)),
-            I("RGB Presets", pystray.Menu(rgb_items)),
-            pystray.Menu.SEPARATOR,
-            I("Mode: Quiet", lambda ic, it: c.set_power_mode("quiet"),
-              checked=lambda it: c._ls().get("mode") == "quiet", radio=True),
-            I("Mode: Entertainment", lambda ic, it: c.set_power_mode("ent"),
-              checked=lambda it: c._ls().get("mode") == "ent", radio=True),
-            I("Mode: Performance", lambda ic, it: c.set_power_mode("perf"),
-              checked=lambda it: c._ls().get("mode") == "perf", radio=True),
-            I("Mode: Turbo", lambda ic, it: c.set_power_mode("turbo"),
-              checked=lambda it: c._ls().get("mode") == "turbo", radio=True),
-            pystray.Menu.SEPARATOR,
-            I("Fan: Auto", lambda ic, it: c.set_fan_mode("auto"),
-              checked=lambda it: c._ls().get("fan") == "auto", radio=True),
-            I("Fan: Maximum", lambda ic, it: c.set_fan_mode("max"),
-              checked=lambda it: c._ls().get("fan") == "max", radio=True),
-            pystray.Menu.SEPARATOR,
-            I("LEDs On", lambda ic, it: c.toggle_led_power(),
-              checked=lambda it: c._led().get("on", True)),
-            I("Live FX", fx_menu),
-            pystray.Menu.SEPARATOR,
-            I("Charge Limit (70-80%)", lambda ic, it: c.set_charge("limit", 70, 80),
-              checked=lambda it: c._ls().get("charge", {}).get("what") == "limit", radio=True),
-            I("Full Charge (100%)", lambda ic, it: c.set_charge("full"),
-              checked=lambda it: c._ls().get("charge", {}).get("what") == "full", radio=True),
-            pystray.Menu.SEPARATOR,
-            I("Quit", lambda ic, it: c.quit_app()),
+        # Live Telemetry Pill
+        pill = QFrame()
+        pill.setObjectName("pill")
+        pl = QHBoxLayout(pill)
+        pl.setContentsMargins(10, 4, 12, 4)
+        pl.setSpacing(8)
+        self.conn_dot = QLabel("●")
+        self.conn_dot.setStyleSheet("color: #22c55e; font-size: 10px;")
+        self.hdr_tele = QLabel("CPU --°C  |  GPU --°C  |  Fans -- / -- RPM")
+        self.hdr_tele.setStyleSheet("font-size: 12px; font-weight: 600;")
+        pl.addWidget(self.conn_dot)
+        pl.addWidget(self.hdr_tele)
+
+        tl.addWidget(logo)
+        tl.addWidget(title)
+        tl.addWidget(ver)
+        tl.addWidget(pill)
+        tl.addStretch(1)
+
+        p_lbl = QLabel("Profiles")
+        p_lbl.setObjectName("muted")
+        tl.addWidget(p_lbl)
+        self.prof_layout = QHBoxLayout()
+        self.prof_layout.setSpacing(5)
+        tl.addLayout(self.prof_layout)
+        self.prof_btns = {}
+
+        btn_psave = QPushButton("Save")
+        btn_psave.setProperty("size", "sm")
+        btn_psave.clicked.connect(self.core.save_global_profile)
+        btn_pren = QPushButton("Rename")
+        btn_pren.setProperty("size", "sm")
+        btn_pren.clicked.connect(self.rename_global_dialog)
+        tl.addWidget(btn_psave)
+        tl.addWidget(btn_pren)
+        outer.addWidget(top)
+
+        # Navigation Tabs
+        nav = QHBoxLayout()
+        nav.setContentsMargins(16, 10, 16, 4)
+        nav.setSpacing(8)
+        self.btn_tab_perf = QPushButton("⚡  Performance & System")
+        self.btn_tab_perf.setObjectName("tabBtn")
+        self.btn_tab_perf.clicked.connect(lambda: self.switch_tab(0))
+        self.btn_tab_led = QPushButton("✦  Lighting Studio")
+        self.btn_tab_led.setObjectName("tabBtn")
+        self.btn_tab_led.clicked.connect(lambda: self.switch_tab(1))
+        nav.addWidget(self.btn_tab_perf)
+        nav.addWidget(self.btn_tab_led)
+        nav.addStretch(1)
+        outer.addLayout(nav)
+
+        # Stacked Pages
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._wrap_scroll(self._build_perf_page()))
+        self.stack.addWidget(self._wrap_scroll(self._build_led_page()))
+        outer.addWidget(self.stack, 1)
+        self.switch_tab(0)
+
+    def _wrap_scroll(self, widget):
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(widget)
+        return sc
+
+    def switch_tab(self, idx):
+        self.stack.setCurrentIndex(idx)
+        for i, b in enumerate((self.btn_tab_perf, self.btn_tab_led)):
+            b.setProperty("active", "true" if i == idx else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    # ---------------------------------------------------------------- Page 1: Performance & System
+    def _build_perf_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 8, 16, 16)
+        lay.setSpacing(12)
+
+        # Row 1: Power & Fan
+        r1 = QHBoxLayout()
+        r1.setSpacing(12)
+
+        p_card, p_lay = w.make_card("Power Mode")
+        p_row = QHBoxLayout()
+        p_row.setSpacing(7)
+        self.mode_btns = {}
+        for txt, key in (("Quiet", "quiet"), ("Entertainment", "ent"), ("Performance", "perf"), ("Turbo", "turbo")):
+            b = QPushButton(txt)
+            b.clicked.connect(lambda _=False, m=key: self.core.set_power_mode(m))
+            p_row.addWidget(b, 1)
+            self.mode_btns[key] = b
+        p_lay.addLayout(p_row)
+        r1.addWidget(p_card, 1)
+
+        f_card, f_lay = w.make_card("Fan Control")
+        f_row = QHBoxLayout()
+        f_row.setSpacing(7)
+        self.fan_btns = {}
+        for txt, key in (("Auto", "auto"), ("Maximum", "max"), ("Noiseless", "noiseless"), ("Custom", "custom")):
+            b = QPushButton(txt)
+            b.clicked.connect(lambda _=False, f=key: self.on_fan_click(f))
+            f_row.addWidget(b, 1)
+            self.fan_btns[key] = b
+        f_lay.addLayout(f_row)
+        r1.addWidget(f_card, 1)
+        lay.addLayout(r1)
+
+        # Row 2: 60s Mini Sparkline Graphs
+        r2 = QHBoxLayout()
+        r2.setSpacing(12)
+
+        self.lbl_g_temp = QLabel("CPU --°C  •  GPU --°C")
+        self.lbl_g_temp.setStyleSheet("font-size: 11px; font-weight: 700; color: #00d4ff;")
+        tc, tl = w.make_card("Thermals (Last 60s)", right_widget=self.lbl_g_temp)
+        self.temp_chart = w.SparklineChart([
+            ("cpu", "#00d4ff", QColor(0, 212, 255, 65)),
+            ("gpu", "#ff2a6d", QColor(255, 42, 109, 60)),
+        ], 25, 100)
+        tl.addWidget(self.temp_chart)
+        r2.addWidget(tc, 1)
+
+        self.lbl_g_fan = QLabel("CPU -- RPM  •  GPU -- RPM")
+        self.lbl_g_fan.setStyleSheet("font-size: 11px; font-weight: 700; color: #22c55e;")
+        fc, fl = w.make_card("Fan Speeds (Last 60s)", bullet_color="#22c55e", right_widget=self.lbl_g_fan)
+        self.fan_chart = w.SparklineChart([
+            ("fan1", "#22c55e", QColor(34, 197, 94, 60)),
+            ("fan2", "#f59e0b", QColor(245, 158, 11, 55)),
+        ], 0, 5600)
+        fl.addWidget(self.fan_chart)
+        r2.addWidget(fc, 1)
+        lay.addLayout(r2)
+
+        # Row 3: Battery Charge Limit
+        cc, cl = w.make_card("Battery Charge Limit")
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        self.charge_badge = QLabel("LIMIT ON: 70-80%")
+        self.charge_badge.setObjectName("badge")
+        self.cb_ch_start = QComboBox()
+        self.cb_ch_start.addItems([str(x) for x in n.CHARGE_START_OPTIONS])
+        self.cb_ch_stop = QComboBox()
+        self.cb_ch_stop.addItems(["60", "70", "80", "90", "100"])
+        self.btn_ch_lim = QPushButton("Apply Limit")
+        self.btn_ch_lim.clicked.connect(self.on_charge_limit)
+        self.btn_ch_full = QPushButton("Full Charge (100%)")
+        self.btn_ch_full.clicked.connect(lambda: self.core.set_charge("full"))
+        btn_ch_read = QPushButton("Read Hardware")
+        btn_ch_read.setProperty("size", "sm")
+        btn_ch_read.clicked.connect(self.core.read_charge_hw)
+
+        crow.addWidget(self.charge_badge)
+        l1 = QLabel("Start below"); l1.setObjectName("muted")
+        l2 = QLabel("Stop at"); l2.setObjectName("muted")
+        crow.addWidget(l1)
+        crow.addWidget(self.cb_ch_start)
+        crow.addWidget(l2)
+        crow.addWidget(self.cb_ch_stop)
+        crow.addWidget(self.btn_ch_lim)
+        crow.addWidget(self.btn_ch_full)
+        crow.addStretch(1)
+        crow.addWidget(btn_ch_read)
+        cl.addLayout(crow)
+        lay.addWidget(cc)
+
+        # Row 4: Hardware Switches
+        hc, hl = w.make_card("Hardware Switches (Verified)")
+        mux_row = QHBoxLayout()
+        mux_row.setSpacing(8)
+        mux_lbl = QLabel("GPU MUX (Reboot):")
+        mux_lbl.setStyleSheet("font-weight: 600;")
+        self.btn_mux_disc = QPushButton("Discrete GPU Only")
+        self.btn_mux_disc.clicked.connect(lambda: self.confirm_mux("discrete"))
+        self.btn_mux_hyb = QPushButton("MSHybrid (iGPU + RTX)")
+        self.btn_mux_hyb.clicked.connect(lambda: self.confirm_mux("mshybrid"))
+        mux_row.addWidget(mux_lbl)
+        mux_row.addWidget(self.btn_mux_disc)
+        mux_row.addWidget(self.btn_mux_hyb)
+        mux_row.addStretch(1)
+
+        hz_lbl = QLabel("Refresh:")
+        hz_lbl.setObjectName("muted")
+        mux_row.addWidget(hz_lbl)
+        self.hz_btns = {}
+        display_rates = [r for r in self.core.avail_hz if r in (60, 120, 144, 165, 240)] or self.core.avail_hz[:2]
+        for r in display_rates:
+            b = QPushButton(f"{r} Hz")
+            b.setProperty("size", "sm")
+            b.clicked.connect(lambda _=False, hz=r: self.core.set_refresh(hz))
+            mux_row.addWidget(b)
+            self.hz_btns[r] = b
+        hl.addLayout(mux_row)
+
+        tog_row = QHBoxLayout()
+        tog_row.setSpacing(8)
+        self.btn_win_lock = QPushButton("Win-Key Lock: OFF")
+        self.btn_win_lock.clicked.connect(lambda: self.core.toggle_kbd_lock("win_lock"))
+        self.btn_fn_lock = QPushButton("Fn-Key Lock: ON")
+        self.btn_fn_lock.clicked.connect(lambda: self.core.toggle_kbd_lock("fn_lock"))
+        self.btn_swap_fn = QPushButton("Swap Win-Fn: OFF")
+        self.btn_swap_fn.clicked.connect(lambda: self.core.toggle_kbd_lock("swap_win_fn"))
+        self.btn_camera = QPushButton("Camera: ON")
+        self.btn_camera.clicked.connect(self.core.toggle_camera)
+        for b in (self.btn_win_lock, self.btn_fn_lock, self.btn_swap_fn, self.btn_camera):
+            tog_row.addWidget(b)
+        tog_row.addStretch(1)
+        hl.addLayout(tog_row)
+        lay.addWidget(hc)
+
+        # Row 5: App Settings & Automation
+        sc, sl = w.make_card("App Settings & Automation")
+        sr1 = QHBoxLayout()
+        sr1.setSpacing(16)
+        self.sw_autostart = w.ToggleSwitch("Autostart (3s boot)")
+        self.sw_block_cc = w.ToggleSwitch("Keep Acer CC closed")
+        self.sw_wake = w.ToggleSwitch("Re-apply after sleep")
+        self.sw_boot_led = w.ToggleSwitch("Boot LED effect")
+        self.sw_toast = w.ToggleSwitch("On-screen Toast OSD")
+        self.sw_autostart.toggled.connect(lambda v: self._upd_setting("autostart", v))
+        self.sw_block_cc.toggled.connect(lambda v: self._upd_setting("block_cc", v))
+        self.sw_wake.toggled.connect(lambda v: self._upd_setting("reapply_on_wake", v))
+        self.sw_boot_led.toggled.connect(lambda v: self._upd_setting("boot_led", v))
+        self.sw_toast.toggled.connect(lambda v: self._upd_setting("toast_osd", v))
+        for s in (self.sw_autostart, self.sw_block_cc, self.sw_wake, self.sw_boot_led, self.sw_toast):
+            sr1.addWidget(s)
+        sr1.addStretch(1)
+        sl.addLayout(sr1)
+
+        sr2 = QHBoxLayout()
+        sr2.setSpacing(10)
+        self.sw_auto_pow = w.ToggleSwitch("Auto-switch AC/Battery")
+        self.sw_auto_pow.toggled.connect(lambda v: self._upd_setting("auto_power", v))
+        self.cb_ac_mode = QComboBox()
+        self.cb_bat_mode = QComboBox()
+        for m in n.ALL_MODES:
+            self.cb_ac_mode.addItem(m.title(), m)
+            self.cb_bat_mode.addItem(m.title(), m)
+        self.cb_ac_mode.currentIndexChanged.connect(lambda: self._upd_setting("ac_mode", self.cb_ac_mode.currentData()))
+        self.cb_bat_mode.currentIndexChanged.connect(lambda: self._upd_setting("battery_mode", self.cb_bat_mode.currentData()))
+        self.sw_quiet_hz = w.ToggleSwitch("Quiet 60Hz on battery (Acer FnKey)")
+        self.sw_quiet_hz.toggled.connect(lambda v: self._upd_setting("quiet_hz", v))
+
+        sr2.addWidget(self.sw_auto_pow)
+        la = QLabel("AC:"); la.setObjectName("muted")
+        lb = QLabel("Battery:"); lb.setObjectName("muted")
+        sr2.addWidget(la); sr2.addWidget(self.cb_ac_mode)
+        sr2.addWidget(lb); sr2.addWidget(self.cb_bat_mode)
+        sr2.addSpacing(8)
+        sr2.addWidget(self.sw_quiet_hz)
+        sr2.addStretch(1)
+        sl.addLayout(sr2)
+        lay.addWidget(sc)
+
+        # Collapsible Activity Log
+        log_row = QHBoxLayout()
+        self.btn_log_toggle = QPushButton("Show Activity Log ▸")
+        self.btn_log_toggle.setProperty("size", "sm")
+        self.btn_log_toggle.clicked.connect(self.toggle_log)
+        log_row.addWidget(self.btn_log_toggle)
+        log_row.addStretch(1)
+        lay.addLayout(log_row)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setObjectName("logBox")
+        self.log_box.setReadOnly(True)
+        self.log_box.setFixedHeight(120)
+        self.log_box.setVisible(False)
+        self.log_box.setPlainText(self.core.logger.dump())
+        lay.addWidget(self.log_box)
+        lay.addStretch(1)
+        return page
+
+    # ---------------------------------------------------------------- Page 2: Lighting Studio
+    def _build_led_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 8, 16, 16)
+        lay.setSpacing(12)
+
+        # Master Lighting & RGB Presets
+        self.fx_badge = QLabel("Hardware: Static")
+        self.fx_badge.setObjectName("badge")
+        self.fx_badge.setStyleSheet("color: #00d4ff;")
+        mc, ml = w.make_card("Lighting Power & Independent RGB Presets", right_widget=self.fx_badge)
+
+        mr1 = QHBoxLayout()
+        mr1.setSpacing(14)
+        self.btn_led_power = QPushButton("LEDs: ON")
+        self.btn_led_power.setFixedWidth(112)
+        self.btn_led_power.clicked.connect(lambda: self.core.toggle_led_power(notify=False))
+        self.sw_wb = w.ToggleSwitch("True White Calibration")
+        self.sw_wb.toggled.connect(lambda v: self._upd_led("white_balance", v))
+        self.sw_fade = w.ToggleSwitch("Smooth Color Fade")
+        self.sw_fade.toggled.connect(lambda v: self._upd_led("smooth_fade", v))
+        ilbl = QLabel("Idle Auto-Dim (min):")
+        ilbl.setObjectName("muted")
+        self.cb_idle_dim = QComboBox()
+        for val, lbl in ((0, "Off"), (1, "1"), (3, "3"), (5, "5"), (10, "10"), (15, "15")):
+            self.cb_idle_dim.addItem(lbl, val)
+        self.cb_idle_dim.currentIndexChanged.connect(lambda: self._upd_setting("idle_dim_mins", int(self.cb_idle_dim.currentData())))
+        mr1.addWidget(self.btn_led_power)
+        mr1.addWidget(self.sw_wb)
+        mr1.addWidget(self.sw_fade)
+        mr1.addWidget(ilbl)
+        mr1.addWidget(self.cb_idle_dim)
+        mr1.addStretch(1)
+        ml.addLayout(mr1)
+
+        mr2 = QHBoxLayout()
+        mr2.setSpacing(6)
+        rlbl = QLabel("RGB Presets:")
+        rlbl.setObjectName("muted")
+        mr2.addWidget(rlbl)
+        self.rgb_preset_layout = QHBoxLayout()
+        self.rgb_preset_layout.setSpacing(5)
+        mr2.addLayout(self.rgb_preset_layout)
+        self.rgb_preset_btns = {}
+
+        for txt, fn in (("Save", self.core.save_rgb_preset), ("+ New", self.new_rgb_dialog),
+                        ("Rename", self.rename_rgb_dialog), ("Delete", self.core.delete_rgb_preset)):
+            b = QPushButton(txt)
+            b.setProperty("size", "sm")
+            b.clicked.connect(fn)
+            mr2.addWidget(b)
+        mr2.addStretch(1)
+        ml.addLayout(mr2)
+        lay.addWidget(mc)
+
+        # Multi-Zone Strip
+        z_tools = QWidget()
+        ztl = QHBoxLayout(z_tools)
+        ztl.setContentsMargins(0, 0, 0, 0)
+        ztl.setSpacing(6)
+        self.btn_sel_all = QPushButton("Select All")
+        self.btn_sel_all.setProperty("size", "sm")
+        self.btn_sel_all.clicked.connect(self.select_all_zones)
+        btn_solo = QPushButton("Single (Zone 1)")
+        btn_solo.setProperty("size", "sm")
+        btn_solo.clicked.connect(self.select_solo_zone)
+        ztl.addWidget(self.btn_sel_all)
+        ztl.addWidget(btn_solo)
+
+        zc, zl = w.make_card("Zones & Back Logo — Click Any Combination to Edit Together", right_widget=z_tools)
+        zrow = QHBoxLayout()
+        zrow.setSpacing(8)
+        self.zone_tiles = {}
+        for key, title, sub in ((0, "Zone 1", "Sub"), (1, "Zone 2", "Bass"), (2, "Zone 3", "Mids"),
+                                (3, "Zone 4", "Highs"), ("logo", "Back Logo", "Lid")):
+            t = w.ZoneTile(title, sub)
+            t.clicked.connect(lambda _=False, k=key: self.toggle_zone(k))
+            zrow.addWidget(t, 1)
+            self.zone_tiles[key] = t
+        zl.addLayout(zrow)
+        lay.addWidget(zc)
+
+        # Color Studio + Effects Split
+        mid = QHBoxLayout()
+        mid.setSpacing(12)
+
+        pc, pl = w.make_card("Color Studio")
+        self.picker = w.ColorStudio()
+        self.picker.colorPicked.connect(self.on_color_picked)
+        pl.addWidget(self.picker)
+        mid.addWidget(pc, 11)
+
+        ec, el = w.make_card("Hardware Modes (0% CPU)")
+        hw_grid = QGridLayout()
+        hw_grid.setSpacing(6)
+        self.hw_eff_btns = {}
+        for idx, eff in enumerate(n.EFFECTS.keys()):
+            b = QPushButton(eff.title())
+            b.setProperty("size", "sm")
+            b.clicked.connect(lambda _=False, e=eff: self.core.set_hw_effect(e))
+            hw_grid.addWidget(b, idx // 4, idx % 4)
+            self.hw_eff_btns[eff] = b
+        el.addLayout(hw_grid)
+
+        el.addSpacing(8)
+        fx_hdr = QHBoxLayout()
+        d2 = QLabel("●"); d2.setStyleSheet("color: #ff2a6d; font-size: 9px;")
+        l2 = QLabel("LIVE FX (MUSIC / SCREEN / TEMPS)"); l2.setObjectName("cardTitle")
+        fx_hdr.addWidget(d2); fx_hdr.addWidget(l2); fx_hdr.addStretch(1)
+        el.addLayout(fx_hdr)
+
+        fx_grid = QGridLayout()
+        fx_grid.setSpacing(6)
+        self.fx_btns = {}
+        for idx, (lbl, fid) in enumerate([
+            ("Music EQ", "music_eq"), ("Music Wave", "music_wave"), ("Ambilight", "ambient"),
+            ("Temp RGB", "temps"), ("Smooth Wave", "smooth_wave"), ("Cyberpunk", "cyberpunk"),
+        ]):
+            b = QPushButton(lbl)
+            b.setProperty("size", "sm")
+            b.clicked.connect(lambda _=False, m=fid: self.core.set_live_fx(m))
+            fx_grid.addWidget(b, idx // 3, idx % 3)
+            self.fx_btns[fid] = b
+        el.addLayout(fx_grid)
+        el.addStretch(1)
+        mid.addWidget(ec, 9)
+        lay.addLayout(mid)
+
+        # Bottom Sliders Card
+        slc, sll = w.make_card("Brightness, Speed, Smoothness (FPS) & Music Sensitivity")
+        sl_row = QHBoxLayout()
+        sl_row.setSpacing(16)
+
+        def mk_slider(name, lo, hi, tint, color, on_val):
+            col = QVBoxLayout()
+            col.setSpacing(5)
+            h = QHBoxLayout()
+            ln = QLabel(name); ln.setObjectName("muted")
+            lv = QLabel(""); lv.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 11px;")
+            h.addWidget(ln); h.addStretch(1); h.addWidget(lv)
+            s = QSlider(Qt.Orientation.Horizontal)
+            s.setRange(lo, hi)
+            if tint:
+                s.setProperty("tint", tint)
+            s.valueChanged.connect(on_val)
+            col.addLayout(h)
+            col.addWidget(s)
+            sl_row.addLayout(col, 1)
+            return s, lv
+
+        self.sl_br, self.lbl_br = mk_slider("Brightness", 0, 4, "", "#00d4ff", lambda v: self._on_slider("brightness", v))
+        self.sl_sp, self.lbl_sp = mk_slider("HW Effect Speed", 1, 4, "", "#00d4ff", lambda v: self._on_slider("speed", v))
+        self.sl_fps, self.lbl_fps = mk_slider("FX Smoothness", 4, 15, "green", "#22c55e", lambda v: self._on_slider("fx_fps", v))
+        self.sl_sens, self.lbl_sens = mk_slider("Music Sensitivity", 5, 35, "nitro", "#ff2a6d", lambda v: self._on_slider("sens", v / 10.0))
+        sll.addLayout(sl_row)
+        lay.addWidget(slc)
+        lay.addStretch(1)
+        return page
+
+    # ---------------------------------------------------------------- Native Qt System Tray
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(self)
+        self.tray_menu = QMenu()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self._rebuild_tray_menu()
+        self.tray.show()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.DoubleClick, QSystemTrayIcon.ActivationReason.Trigger):
+            self.bring_to_front()
+
+    def _rebuild_tray_menu(self):
+        m = self.tray_menu
+        m.clear()
+        c = self.core
+        ls = c._ls()
+        led = c._led()
+
+        act_open = QAction("Open NitroZone", m)
+        font = act_open.font(); font.setBold(True); act_open.setFont(font)
+        act_open.triggered.connect(self.bring_to_front)
+        m.addAction(act_open)
+
+        # Global Profiles submenu
+        pm = m.addMenu("Global Profiles")
+        pg = QActionGroup(pm)
+        for nm in c.store["profile_order"]:
+            a = QAction(nm, pm, checkable=True)
+            a.setChecked(c.store.get("active_profile") == nm)
+            a.triggered.connect(lambda _=False, name=nm: c.apply_global_profile(name))
+            pg.addAction(a); pm.addAction(a)
+
+        # RGB Presets submenu
+        rm = m.addMenu("RGB Presets")
+        rg = QActionGroup(rm)
+        for nm in c.store["rgb_preset_order"]:
+            a = QAction(nm, rm, checkable=True)
+            a.setChecked(c.store.get("active_rgb_preset") == nm)
+            a.triggered.connect(lambda _=False, name=nm: c.apply_rgb_preset(name))
+            rg.addAction(a); rm.addAction(a)
+
+        m.addSeparator()
+        mg = QActionGroup(m)
+        for lbl, key in (("Mode: Quiet", "quiet"), ("Mode: Entertainment", "ent"),
+                         ("Mode: Performance", "perf"), ("Mode: Turbo", "turbo")):
+            a = QAction(lbl, m, checkable=True)
+            a.setChecked(ls.get("mode") == key)
+            a.triggered.connect(lambda _=False, k=key: c.set_power_mode(k))
+            mg.addAction(a); m.addAction(a)
+
+        m.addSeparator()
+        fg = QActionGroup(m)
+        for lbl, key in (("Fan: Auto", "auto"), ("Fan: Maximum", "max")):
+            a = QAction(lbl, m, checkable=True)
+            a.setChecked(ls.get("fan") == key)
+            a.triggered.connect(lambda _=False, k=key: c.set_fan_mode(k))
+            fg.addAction(a); m.addAction(a)
+
+        m.addSeparator()
+        a_led = QAction("LEDs On", m, checkable=True)
+        a_led.setChecked(bool(led.get("on", True)))
+        a_led.triggered.connect(lambda: c.toggle_led_power())
+        m.addAction(a_led)
+
+        fxm = m.addMenu("Live FX")
+        fxg = QActionGroup(fxm)
+        for lbl, key in (("Off (Hardware Effect)", "off"), ("Music EQ", "music_eq"), ("Music Wave", "music_wave"),
+                         ("Smooth Wave", "smooth_wave"), ("Screen Ambilight", "ambient"),
+                         ("CPU/GPU Temp", "temps"), ("Cyberpunk", "cyberpunk")):
+            a = QAction(lbl, fxm, checkable=True)
+            a.setChecked(led.get("fx_mode", "off") == key)
+            a.triggered.connect(lambda _=False, k=key: c.set_live_fx(k, notify=True))
+            fxg.addAction(a); fxm.addAction(a)
+
+        m.addSeparator()
+        cg = QActionGroup(m)
+        ch_w = ls.get("charge", {}).get("what", "limit")
+        a_lim = QAction("Charge Limit (70-80%)", m, checkable=True)
+        a_lim.setChecked(ch_w == "limit")
+        a_lim.triggered.connect(lambda: c.set_charge("limit", 70, 80))
+        a_full = QAction("Full Charge (100%)", m, checkable=True)
+        a_full.setChecked(ch_w == "full")
+        a_full.triggered.connect(lambda: c.set_charge("full"))
+        cg.addAction(a_lim); cg.addAction(a_full)
+        m.addAction(a_lim); m.addAction(a_full)
+
+        m.addSeparator()
+        a_quit = QAction("Quit", m)
+        a_quit.triggered.connect(self.quit_app)
+        m.addAction(a_quit)
+
+        mode = ls.get("mode", "ent")
+        if mode != self._last_tray_mode:
+            self._last_tray_mode = mode
+            ic = w.make_tray_icon(mode)
+            self.tray.setIcon(ic)
+            self.setWindowIcon(ic)
+            self.tray.setToolTip(f"NitroZone v{VERSION} ({mode.title()})")
+
+    # ---------------------------------------------------------------- Handlers & Dialogs
+    def _upd_setting(self, key, val):
+        if not self._syncing_ui:
+            self.core.update_setting(key, val)
+
+    def _upd_led(self, key, val):
+        if not self._syncing_ui:
+            self.core.update_led_param(key, val)
+
+    def _on_slider(self, key, val):
+        self._refresh_slider_labels()
+        if not self._syncing_ui:
+            self.core.update_led_param(key, val)
+
+    def on_fan_click(self, fan):
+        ok, msg = self.core.set_fan_mode(fan)
+        if not ok:
+            QMessageBox.information(self, "Fan Mode", msg)
+
+    def on_charge_limit(self):
+        st = int(self.cb_ch_start.currentText())
+        sp = int(self.cb_ch_stop.currentText())
+        ok, msg = self.core.set_charge("limit", st, sp)
+        if not ok:
+            QMessageBox.warning(self, "Charge Limit", msg)
+
+    def confirm_mux(self, target):
+        if self.core.gpu_mux == target:
+            QMessageBox.information(self, "GPU MUX Switch", f"Already running in {target.upper()} mode.")
+            return
+        lbl = "Discrete GPU Only (RTX 5050)" if target == "discrete" else "MSHybrid (Intel iGPU + RTX 5050)"
+        res = QMessageBox.question(
+            self,
+            "Confirm GPU MUX Switch & Restart",
+            f"Switch hardware GPU mode to {lbl}?\n\nWindows will restart immediately for the BIOS switch to take effect. Save open work first.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
         )
-        mode = c._ls().get("mode", "ent")
-        self._last_icon_mode = mode
-        return pystray.Icon("NitroZone", make_icon(mode), f"NitroZone v{VERSION} ({mode.title()})", menu)
+        if res == QMessageBox.StandardButton.Yes:
+            self.core.switch_gpu_mux(target)
 
+    def rename_global_dialog(self):
+        cur = self.core.store.get("active_profile", "Daily")
+        txt, ok = QInputDialog.getText(self, "Rename Global Profile", f"New name for '{cur}':", text=cur)
+        if ok and txt.strip():
+            self.core.rename_global_profile(txt.strip())
 
-class BridgeApi:
-    """Clean JS-exposed API surface for WebView2."""
-    def __init__(self, core):
-        self._c = core
+    def new_rgb_dialog(self):
+        txt, ok = QInputDialog.getText(self, "New RGB Preset", "Enter name for lighting preset (lighting only):")
+        if ok and txt.strip():
+            self.core.new_rgb_preset(txt.strip())
 
-    def get_state(self): return self._c.get_state_payload()
-    def set_power_mode(self, m): self._c.set_power_mode(m); return True
-    def set_fan_mode(self, f): return self._c.set_fan_mode(f)
-    def set_charge(self, w, st=70, sp=80): return self._c.set_charge(w, st, sp)
-    def read_charge(self): return self._c.read_charge_hw()
-    def switch_gpu_mux(self, t): return self._c.switch_gpu_mux(t)
-    def set_refresh(self, hz): return self._c.set_refresh(hz)
-    def toggle_kbd_lock(self, k): self._c.toggle_kbd_lock(k); return True
-    def toggle_camera(self): self._c.toggle_camera(); return True
-    def update_setting(self, k, v): return self._c.update_setting(k, v)
-    def set_led_colors(self, zones, logo, smooth=False): self._c.set_led_colors(zones, logo, smooth); return True
-    def set_hw_effect(self, eff): self._c.set_hw_effect(eff); return True
-    def set_live_fx(self, mode): self._c.set_live_fx(mode, notify=False); return True
-    def toggle_led_power(self): self._c.toggle_led_power(notify=False); return True
-    def update_led_param(self, k, v): self._c.update_led_param(k, v); return True
-    def apply_global_profile(self, nm): self._c.apply_global_profile(nm); return True
-    def save_global_profile(self): self._c.save_global_profile(); return True
-    def rename_global_profile(self, nm): return self._c.rename_global_profile(nm)
-    def apply_rgb_preset(self, nm): self._c.apply_rgb_preset(nm); return True
-    def save_rgb_preset(self): self._c.save_rgb_preset(); return True
-    def new_rgb_preset(self, nm): return self._c.new_rgb_preset(nm)
-    def rename_rgb_preset(self, nm): return self._c.rename_rgb_preset(nm)
-    def delete_rgb_preset(self): return self._c.delete_rgb_preset()
+    def rename_rgb_dialog(self):
+        cur = self.core.store.get("active_rgb_preset", "Preset")
+        txt, ok = QInputDialog.getText(self, "Rename RGB Preset", f"New name for '{cur}':", text=cur)
+        if ok and txt.strip():
+            self.core.rename_rgb_preset(txt.strip())
+
+    def toggle_log(self):
+        vis = not self.log_box.isVisible()
+        self.log_box.setVisible(vis)
+        self.btn_log_toggle.setText("Hide Activity Log ▾" if vis else "Show Activity Log ▸")
+
+    # ---------------------------------------------------------------- Multi-Zone & Color Picker
+    def toggle_zone(self, key):
+        if key in self.selected_zones:
+            if len(self.selected_zones) > 1:
+                self.selected_zones.remove(key)
+        else:
+            self.selected_zones.add(key)
+        led = self.core._led()
+        if key in self.selected_zones:
+            hx = led["logo"] if key == "logo" else led["zones"][key]
+            self.picker.set_hex(hx, notify=False)
+        self._refresh_zone_strip()
+
+    def select_all_zones(self):
+        self.selected_zones = {0, 1, 2, 3, "logo"}
+        self.picker.set_hex(self.core._led()["zones"][0], notify=False)
+        self._refresh_zone_strip()
+
+    def select_solo_zone(self):
+        self.selected_zones = {0}
+        self.picker.set_hex(self.core._led()["zones"][0], notify=False)
+        self._refresh_zone_strip()
+
+    def on_color_picked(self, hx, smooth):
+        led = self.core._led()
+        zones = list(led["zones"])
+        logo = led["logo"]
+        clean = hx.lstrip("#").lower()
+        for z in self.selected_zones:
+            if z == "logo":
+                logo = clean
+            else:
+                zones[z] = clean
+        led["zones"], led["logo"] = zones, logo
+        self._refresh_zone_strip()
+        if smooth:
+            self._drag_timer.stop()
+            self.core.set_led_colors(zones, logo, smooth=True)
+        else:
+            self._pending_color = (zones, logo)
+            if not self._drag_timer.isActive():
+                self._drag_timer.start()
+
+    def _flush_drag_color(self):
+        if self._pending_color:
+            zones, logo = self._pending_color
+            self._pending_color = None
+            self.core.set_led_colors(zones, logo, smooth=False)
+
+    # ---------------------------------------------------------------- Live Signal Slots
+    def on_telemetry(self, pt, hist):
+        gtxt = "Sleep" if pt["gpu"] is None else f"{pt['gpu']}°C"
+        self.hdr_tele.setText(f"CPU {pt['cpu']}°C  |  GPU {gtxt}  |  Fans {pt['fan1']} / {pt['fan2']} RPM")
+        self.lbl_g_temp.setText(f"CPU {pt['cpu']}°C  •  GPU {gtxt}")
+        self.lbl_g_fan.setText(f"CPU {pt['fan1']} RPM  •  GPU {pt['fan2']} RPM")
+        self.temp_chart.set_history(hist)
+        self.fan_chart.set_history(hist)
+
+    def on_fx_preview(self, cols):
+        if not self.isVisible() or self.stack.currentIndex() != 1:
+            return
+        if self.core._led().get("fx_mode", "off") == "off":
+            return
+        for key, hx in zip((0, 1, 2, 3, "logo"), cols):
+            self.zone_tiles[key].set_visual(hx)
+
+    def on_fx_status(self, txt):
+        self.fx_badge.setText(txt)
+
+    def on_log_line(self, s):
+        self.log_box.insertPlainText(s)
+        sb = self.log_box.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    # ---------------------------------------------------------------- Full UI Sync
+    def _refresh_slider_labels(self):
+        self.lbl_br.setText(f"{self.sl_br.value()} / 4")
+        self.lbl_sp.setText(f"{self.sl_sp.value()} / 4")
+        fps = self.sl_fps.value()
+        tag = "Low CPU" if fps <= 6 else ("Balanced" if fps <= 10 else "Ultra Smooth")
+        self.lbl_fps.setText(f"{fps} FPS ({tag})")
+        self.lbl_sens.setText(f"{self.sl_sens.value() / 10.0:.1f}x")
+
+    def _refresh_zone_strip(self):
+        led = self.core._led()
+        for key in (0, 1, 2, 3, "logo"):
+            hx = led["logo"] if key == "logo" else led["zones"][key]
+            self.zone_tiles[key].set_visual(hx, selected=(key in self.selected_zones))
+        w.set_accent(self.btn_sel_all, "cyan" if len(self.selected_zones) == 5 else "")
+
+    def _rebuild_pills(self, layout, mapping, order, active_name, on_click):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        mapping.clear()
+        for nm in order:
+            b = QPushButton(nm)
+            b.setProperty("size", "sm")
+            w.set_accent(b, "cyan" if nm == active_name else "")
+            b.clicked.connect(lambda _=False, name=nm: on_click(name))
+            layout.addWidget(b)
+            mapping[nm] = b
+
+    def refresh_all(self):
+        self._syncing_ui = True
+        try:
+            c = self.core
+            st = c.store
+            ls = c._ls()
+            led = c._led()
+            cfg = st["settings"]
+
+            self.conn_dot.setStyleSheet(f"color: {'#22c55e' if c.h else '#ff2a6d'}; font-size: 10px;")
+
+            # Global Profiles & RGB Preset Pills
+            self._rebuild_pills(self.prof_layout, self.prof_btns, st["profile_order"],
+                                st.get("active_profile"), c.apply_global_profile)
+            self._rebuild_pills(self.rgb_preset_layout, self.rgb_preset_btns, st["rgb_preset_order"],
+                                st.get("active_rgb_preset"), c.apply_rgb_preset)
+
+            # Power & Fan
+            mode_acc = {"quiet": "green", "ent": "cyan", "perf": "amber", "turbo": "nitro"}
+            for k, b in self.mode_btns.items():
+                w.set_accent(b, mode_acc[k] if ls.get("mode") == k else "")
+            for k, b in self.fan_btns.items():
+                w.set_accent(b, "cyan" if ls.get("fan") == k else "")
+
+            # Charge
+            ch = ls.get("charge", {"what": "limit", "start": 70, "stop": 80})
+            is_lim = (ch.get("what") == "limit")
+            if is_lim:
+                self.charge_badge.setText(f"LIMIT ON: {ch.get('start', 70)}% – {ch.get('stop', 80)}%")
+                self.charge_badge.setStyleSheet("color: #22c55e;")
+                self.cb_ch_start.setCurrentText(str(ch.get("start", 70)))
+                self.cb_ch_stop.setCurrentText(str(ch.get("stop", 80)))
+            else:
+                self.charge_badge.setText("FULL CHARGE (100%)")
+                self.charge_badge.setStyleSheet("color: #f59e0b;")
+            w.set_accent(self.btn_ch_lim, "green" if is_lim else "")
+            w.set_accent(self.btn_ch_full, "amber" if not is_lim else "")
+
+            # MUX & Refresh
+            w.set_accent(self.btn_mux_disc, "nitro" if c.gpu_mux == "discrete" else "")
+            w.set_accent(self.btn_mux_hyb, "cyan" if c.gpu_mux == "mshybrid" else "")
+            for hz, b in self.hz_btns.items():
+                w.set_accent(b, "cyan" if hz == c.cur_hz else "")
+
+            # Hardware Switches
+            kl = c.kbd_locks
+            self.btn_win_lock.setText(f"Win-Key Lock: {'ON' if kl['win_lock'] else 'OFF'}")
+            w.set_accent(self.btn_win_lock, "amber" if kl["win_lock"] else "")
+            self.btn_fn_lock.setText(f"Fn-Key Lock: {'ON' if kl['fn_lock'] else 'OFF'}")
+            w.set_accent(self.btn_fn_lock, "cyan" if kl["fn_lock"] else "")
+            self.btn_swap_fn.setText(f"Swap Win-Fn: {'ON' if kl['swap_win_fn'] else 'OFF'}")
+            w.set_accent(self.btn_swap_fn, "amber" if kl["swap_win_fn"] else "")
+            self.btn_camera.setText(f"Camera: {'ON' if c.camera_on else 'OFF'}")
+            w.set_accent(self.btn_camera, "green" if c.camera_on else "")
+
+            # App Settings
+            self.sw_autostart.setChecked(bool(c.autostart_on))
+            self.sw_block_cc.setChecked(bool(cfg.get("block_cc", True)))
+            self.sw_wake.setChecked(bool(cfg.get("reapply_on_wake", False)))
+            self.sw_boot_led.setChecked(bool(cfg.get("boot_led", True)))
+            self.sw_toast.setChecked(bool(cfg.get("toast_osd", True)))
+            self.sw_auto_pow.setChecked(bool(cfg.get("auto_power", False)))
+            self.sw_quiet_hz.setChecked(bool(c.quiet_hz))
+            idx_ac = self.cb_ac_mode.findData(cfg.get("ac_mode", "ent"))
+            if idx_ac >= 0: self.cb_ac_mode.setCurrentIndex(idx_ac)
+            idx_bat = self.cb_bat_mode.findData(cfg.get("battery_mode", "quiet"))
+            if idx_bat >= 0: self.cb_bat_mode.setCurrentIndex(idx_bat)
+            idx_dim = self.cb_idle_dim.findData(int(cfg.get("idle_dim_mins", 0)))
+            if idx_dim >= 0: self.cb_idle_dim.setCurrentIndex(idx_dim)
+
+            # Lighting Studio
+            led_on = bool(led.get("on", True))
+            self.btn_led_power.setText("LEDs: ON" if led_on else "LEDs: OFF")
+            w.set_accent(self.btn_led_power, "green" if led_on else "dangerOff")
+            self.sw_wb.setChecked(bool(led.get("white_balance", True)))
+            self.sw_fade.setChecked(bool(led.get("smooth_fade", True)))
+
+            fx_m = led.get("fx_mode", "off")
+            self.fx_badge.setText(c.fx_status)
+            self.fx_badge.setStyleSheet(f"color: {'#ff2a6d' if (led_on and fx_m != 'off') else '#00d4ff'};")
+
+            for eff, b in self.hw_eff_btns.items():
+                w.set_accent(b, "cyan" if (led_on and fx_m == "off" and eff == led.get("effect")) else "")
+            for fid, b in self.fx_btns.items():
+                w.set_accent(b, "nitro" if (led_on and fid == fx_m) else "")
+
+            self.sl_br.setValue(int(led.get("brightness", 4)))
+            self.sl_sp.setValue(int(led.get("speed", 3)))
+            self.sl_fps.setValue(int(led.get("fx_fps", 10)))
+            self.sl_sens.setValue(int(round(float(led.get("sens", 1.5)) * 10)))
+            self._refresh_slider_labels()
+            self._refresh_zone_strip()
+
+            first_z = next(iter(self.selected_zones), 0)
+            self.picker.set_hex(led["logo"] if first_z == "logo" else led["zones"][first_z], notify=False)
+            self._rebuild_tray_menu()
+        finally:
+            self._syncing_ui = False
 
 
 def _run():
     if not single_instance():
         return
     start_hidden = "--minimized" in sys.argv
-    core = NitroCore(DLL_PATH, start_hidden=start_hidden)
-    api = BridgeApi(core)
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyleSheet(w.DARK_QSS)
 
-    ui_path = os.path.join(n.resource_dir(), "ui", "index.html")
-    if os.path.exists(ui_path):
-        with open(ui_path, "r", encoding="utf-8") as f:
-            ui_html = f.read()
-    else:
-        ui_html = (
-            "<body style='background:#0b0e14;color:#ff2a6d;font-family:Segoe UI;padding:24px'>"
-            f"<h2>UI file missing</h2><p>Expected: {ui_path}</p></body>"
-        )
+    bridge = SignalBridge()
+    core = NitroCore(DLL_PATH, bridge, start_hidden=start_hidden)
+    win = NitroWindow(core, bridge)
+    core.start_background()
 
-    win = webview.create_window(
-        f"NitroZone v{VERSION}",
-        html=ui_html,
-        js_api=api,
-        width=980,
-        height=740,
-        min_size=(840, 620),
-        background_color="#0b0e14",
-        hidden=start_hidden,
-    )
-    core.win = win
+    if not start_hidden:
+        win.show()
 
-    def on_closing():
-        if core.quitting:
-            return True
-        core.hide_window()
-        return False
-
-    win.events.closing += on_closing
-    webview.start(func=core.on_webview_ready, gui="edgechromium")
+    sys.exit(app.exec())
 
 
 def main():

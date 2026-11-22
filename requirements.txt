@@ -1,5 +1,4 @@
-pystray
+PySide6
 pillow
 numpy
 pyaudiowpatch
-pywebview

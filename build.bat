@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==== NitroZone v1.1: build ====
-echo Installing/verifying build tools...
+echo ==== NitroZone v2.0 (PySide6): build ====
+echo Installing/verifying dependencies...
 python -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 (
     echo pip install failed.
@@ -14,7 +14,7 @@ if errorlevel 1 (
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-echo Building NitroZone.exe (may take 1-2 minutes)...
+echo Building NitroZone.exe (PySide6 native)...
 python -m PyInstaller ^
   --noconfirm ^
   --clean ^
@@ -27,14 +27,26 @@ python -m PyInstaller ^
   --workpath "%CD%\build" ^
   --specpath "%CD%\build" ^
   --paths "%CD%\src" ^
+  --hidden-import nitro_widgets ^
   --hidden-import nitro_fx ^
   --hidden-import nitro_toast ^
-  --hidden-import pystray._win32 ^
-  --collect-all webview ^
-  --collect-all pythonnet ^
-  --collect-all clr_loader ^
   --collect-binaries pyaudiowpatch ^
-  --add-data "%CD%\src\ui;ui" ^
+  --exclude-module PySide6.QtWebEngineCore ^
+  --exclude-module PySide6.QtWebEngineWidgets ^
+  --exclude-module PySide6.QtWebEngineQuick ^
+  --exclude-module PySide6.QtQml ^
+  --exclude-module PySide6.QtQuick ^
+  --exclude-module PySide6.QtQuickWidgets ^
+  --exclude-module PySide6.Qt3DCore ^
+  --exclude-module PySide6.Qt3DRender ^
+  --exclude-module PySide6.QtMultimedia ^
+  --exclude-module PySide6.QtMultimediaWidgets ^
+  --exclude-module PySide6.QtPdf ^
+  --exclude-module PySide6.QtSql ^
+  --exclude-module tkinter ^
+  --exclude-module webview ^
+  --exclude-module pythonnet ^
+  --exclude-module pystray ^
   --add-data "%CD%\assets\nitro.ico;." ^
   "%CD%\src\nitro_tray.py"
 

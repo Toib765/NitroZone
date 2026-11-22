@@ -1,5 +1,5 @@
 r"""
-nitroctl.py - Verified hardware driver wrapper + state/profile/RGB-preset store for NitroZone v1.1.
+nitroctl.py - Verified hardware driver wrapper + state/profile/RGB-preset store for NitroZone v2.0.
 """
 import ctypes
 from ctypes import wintypes
@@ -23,7 +23,8 @@ _TABLE_PERF = bytes.fromhex(
 )
 assert len(_TABLE_PERF) == 256
 POWER_ID = {"ent": 3, "perf": 2}
-MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x06)}
+# All modes now default to 0x00 (Auto fan) instead of forcing Custom fan on Performance
+MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x00)}
 ID_TO_MODE = {4: "quiet", 3: "ent", 2: "perf"}
 TURBO_BYTE = 0x42
 ALL_MODES = ["quiet", "ent", "perf", "turbo"]
@@ -40,7 +41,6 @@ ZONE_KEYS = [85, 89, 93, 10]
 LOGO_KEY = 13
 CHARGE_START_OPTIONS = [40, 50, 60, 70, 80, 95]
 
-# White-balance multipliers to eliminate icy bluish tint on laptop RGB LEDs
 WB_SCALE = (1.00, 0.94, 0.76)
 
 U8P = ctypes.POINTER(ctypes.c_ubyte)
@@ -57,7 +57,6 @@ def app_dir():
 
 
 def resource_dir():
-    """Returns PyInstaller _internal (sys._MEIPASS) when frozen, or src/ when running from source."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return sys._MEIPASS
     return os.path.dirname(os.path.abspath(__file__))
@@ -254,9 +253,11 @@ def set_mode(h, name):
         ok = h.set(0x79, bytes([mbyte, 0, 0, 0x19]))
         ok &= h.set(0x79, bytes([0, 0, 0, 0x0E]))
         ok &= h.set(0x79, bytes([fbyte, 0, 0, 0x01]))
-        if name == "perf":
-            ok &= h.ex(fan_table("perf"))[0]
-    print(f"mode {name} {'OK' if ok else 'FAILED'}")
+    # Clear saved fan overrides so Performance (and all other modes) cleanly default to Auto
+    h.appset(4, 5, 0)
+    h.appset(4, 72, 0)
+    h.appset(4, 76, 0)
+    print(f"mode {name} (fan auto) {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -318,7 +319,6 @@ def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True, c
 
 def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_level,
                     effect="static", speed=3, white_balance=True, steps=6, step_delay=0.042):
-    """Smoothly fades 4 zones + logo across discrete transitions (presets, profiles, LED on/off, idle wake)."""
     gen = cancel_fade()
 
     def _run():
@@ -328,7 +328,6 @@ def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_
             s_l = hex_to_tuple(from_logo)
             e_l = hex_to_tuple(to_logo)
 
-            # Scale endpoints by brightness if fading to/from black
             s_scale = 0.0 if from_level <= 0 else 1.0
             e_scale = 0.0 if to_level <= 0 else 1.0
             s_z = [(int(c[0] * s_scale), int(c[1] * s_scale), int(c[2] * s_scale)) for c in s_z]
@@ -343,7 +342,6 @@ def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_
                     if _fade_gen != gen:
                         return
                     k = step / float(steps)
-                    # Ease-in-out curve
                     k = k * k * (3.0 - 2.0 * k)
                     cur_z = [
                         (
@@ -625,7 +623,6 @@ def get_idle_seconds():
 
 # ---------------------------------------------------------------- State, Profiles & RGB Presets
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "nitro")
-PROFILE_PATH = os.path.join(DATA_DIR, "profile.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 
 
@@ -743,10 +740,9 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
         set_mode(h, snap["mode"])
         time.sleep(0.2)
         fan = snap.get("fan")
-        if fan and fan not in ("default",):
-            if not (snap["mode"] == "perf" and fan == "custom"):
-                set_fan(h, fan, snap["mode"])
-                time.sleep(0.15)
+        if fan and fan not in ("auto", "default"):
+            set_fan(h, fan, snap["mode"])
+            time.sleep(0.15)
     led = snap.get("led")
     if led:
         lvl = led.get("brightness", 4) if led.get("on", True) else 0
@@ -768,7 +764,6 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
             charge_set(h, "limit", int(c.get("start", 70)), int(c.get("stop", 80)))
 
 
-# ---------------------------------------------------------------- Autostart Task (NitroZone, 3s)
 def is_autostart_enabled():
     if os.name != "nt":
         return False
