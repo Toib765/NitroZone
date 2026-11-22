@@ -1,0 +1,13 @@
+# Build outputs & Python cache
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec
+
+# Local backups & logs
+*backup*/
+*.log
+
+# Proprietary vendor DLL (keep local; don't upload to GitHub)
+*.dll
