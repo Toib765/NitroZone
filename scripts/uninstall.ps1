@@ -1,12 +1,17 @@
-# Nitro Control uninstaller - run it through uninstall.bat
-$ErrorActionPreference = 'SilentlyContinue'
-$dest = Join-Path $env:ProgramFiles 'NitroCtl'
-Write-Host '== Nitro Control uninstaller ==' -ForegroundColor Cyan
-foreach ($t in 'NitroControl', 'NitroApply') { Unregister-ScheduledTask -TaskName $t -Confirm:$false }
-Get-Process -Name NitroCtl | Stop-Process -Force
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'nitro_tray\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Start-Sleep -Seconds 1
-Remove-Item $dest -Recurse -Force
-Remove-Item (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Nitro Control.lnk') -Force
-Write-Host 'Removed. Acer Control Center is no longer closed automatically, so it will open at login again.'
-Write-Host 'Your settings in %APPDATA%\nitro were kept - delete that folder too if you want everything gone.'
+Write-Host "-- NitroZone Uninstaller --" -ForegroundColor Cyan
+Get-Process -Name "NitroZone","NitroCtl" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+foreach ($t in @("NitroZone","NitroControl","NitroApply")) {
+    Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue
+}
+foreach ($lnk in @(
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\NitroZone.lnk"),
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nitro Control.lnk")
+)) {
+    if (Test-Path $lnk) { Remove-Item $lnk -Force -ErrorAction SilentlyContinue }
+}
+foreach ($dir in @("C:\Program Files\NitroZone", "C:\Program Files\NitroCtl")) {
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Write-Host "NitroZone uninstalled. Saved profiles remain in %APPDATA%\nitro." -ForegroundColor Green
+Read-Host "Press Enter to close"

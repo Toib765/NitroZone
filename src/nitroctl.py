@@ -1,7 +1,6 @@
 r"""
-nitroctl.py - Verified hardware driver wrapper + state/profile/RGB-preset store (v2.1).
+nitroctl.py - Verified hardware driver wrapper + state/profile/RGB-preset store for NitroZone v1.1.
 """
-import argparse
 import ctypes
 from ctypes import wintypes
 import json
@@ -41,17 +40,43 @@ ZONE_KEYS = [85, 89, 93, 10]
 LOGO_KEY = 13
 CHARGE_START_OPTIONS = [40, 50, 60, 70, 80, 95]
 
-# White-balance multipliers to remove icy blue tint on laptop RGB LEDs
+# White-balance multipliers to eliminate icy bluish tint on laptop RGB LEDs
 WB_SCALE = (1.00, 0.94, 0.76)
 
 U8P = ctypes.POINTER(ctypes.c_ubyte)
 LOCK = threading.RLock()
+
+_fade_lock = threading.Lock()
+_fade_gen = 0
 
 
 def app_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_dir():
+    """Returns PyInstaller _internal (sys._MEIPASS) when frozen, or src/ when running from source."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_dll():
+    for base in (app_dir(), resource_dir()):
+        p = os.path.join(base, "InsydeDCHU.dll")
+        if os.path.exists(p):
+            return p
+    for p in (
+        os.environ.get("NITRO_DLL"),
+        r"C:\Program Files\NitroZone\InsydeDCHU.dll",
+        r"C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll",
+        r"C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll",
+    ):
+        if p and os.path.exists(p):
+            return p
+    return "InsydeDCHU.dll"
 
 
 def fan_table(mode):
@@ -77,6 +102,11 @@ def rgb(s):
     return bytes.fromhex(s)
 
 
+def hex_to_tuple(s):
+    b = rgb(s)
+    return (b[0], b[1], b[2])
+
+
 def bright_byte(level):
     return 0 if level <= 0 else min(0x30 * int(level) - 1, 0xBF)
 
@@ -91,6 +121,13 @@ def led_block(effect, speed, level, zones, logo):
         b[0x11 + 3 * i: 0x14 + 3 * i] = c
     b[0x21:0x24] = logo
     return bytes(b)
+
+
+def cancel_fade():
+    global _fade_gen
+    with _fade_lock:
+        _fade_gen += 1
+        return _fade_gen
 
 
 class Dchu:
@@ -157,7 +194,6 @@ class Dchu:
         self._last_fx_key = None
 
     def send_zones_fast(self, z1, z2, z3, z4, logo, brightness_idx=4, white_balance=True, min_gap=0.05, force=False):
-        """Thread-safe Live FX frame sender reusing the single shared DLL handle and 1024-byte out buffer."""
         b = bytearray(256)
         b[0] = 0x2C
         b[1] = 0xFF
@@ -199,7 +235,6 @@ class DryRun(Dchu):
     def appset(self, group, key, value):
         data = bytes([value]) if isinstance(value, int) else bytes(value)
         self._mem[(group, key)] = data
-        print(f"[dry] WriteAppSettings ({group},{key}) = {data.hex(' ')}")
 
     def read_appset(self, group, key, length=1):
         return self._mem.get((group, key), bytes(length))[:length]
@@ -221,7 +256,7 @@ def set_mode(h, name):
         ok &= h.set(0x79, bytes([fbyte, 0, 0, 0x01]))
         if name == "perf":
             ok &= h.ex(fan_table("perf"))[0]
-    print("mode", name, "OK" if ok else "FAILED")
+    print(f"mode {name} {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -245,18 +280,20 @@ def set_fan(h, what, mode="ent"):
             h.appset(4, 5, 0)
             h.appset(4, 72, 0)
             h.appset(4, 76, 0)
-    print("fan", what, f"(mode {mode})", "OK" if ok else "FAILED")
+    print(f"fan {what} (mode {mode}) {'OK' if ok else 'FAILED'}")
     return ok
 
 
 def set_boot_effect(h, on):
     ok = h.set(0x79, bytes([1 if on else 0, 0, 0, 0x1E]))
-    print("boot LED effect", "ON" if on else "OFF", "OK" if ok else "FAILED")
+    print(f"boot LED effect {'ON' if on else 'OFF'} {'OK' if ok else 'FAILED'}")
     return ok
 
 
-# ---------------------------------------------------------------- Lighting
-def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True):
+# ---------------------------------------------------------------- Lighting & Smooth Fade
+def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True, cancel_existing_fade=True):
+    if cancel_existing_fade:
+        cancel_fade()
     eff = EFFECTS[effect] if isinstance(effect, str) else effect
     zones_raw = [rgb(z) for z in zones_hex]
     logo_raw = rgb(logo_hex)
@@ -275,8 +312,63 @@ def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True):
             for k, c in zip(ZONE_KEYS, zones):
                 h.appset(2, k, c)
             h.appset(2, LOGO_KEY, logo)
-    print("led", effect, f"speed={speed} bright={level} wb={int(white_balance)}", "OK" if ok else "FAILED")
+    print(f"led {effect} speed={speed} bright={level} wb={int(white_balance)} {'OK' if ok else 'FAILED'}")
     return ok
+
+
+def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_level,
+                    effect="static", speed=3, white_balance=True, steps=6, step_delay=0.042):
+    """Smoothly fades 4 zones + logo across discrete transitions (presets, profiles, LED on/off, idle wake)."""
+    gen = cancel_fade()
+
+    def _run():
+        try:
+            s_z = [hex_to_tuple(c) for c in from_zones]
+            e_z = [hex_to_tuple(c) for c in to_zones]
+            s_l = hex_to_tuple(from_logo)
+            e_l = hex_to_tuple(to_logo)
+
+            # Scale endpoints by brightness if fading to/from black
+            s_scale = 0.0 if from_level <= 0 else 1.0
+            e_scale = 0.0 if to_level <= 0 else 1.0
+            s_z = [(int(c[0] * s_scale), int(c[1] * s_scale), int(c[2] * s_scale)) for c in s_z]
+            s_l = (int(s_l[0] * s_scale), int(s_l[1] * s_scale), int(s_l[2] * s_scale))
+            t_z = [(int(c[0] * e_scale), int(c[1] * e_scale), int(c[2] * e_scale)) for c in e_z]
+            t_l = (int(e_l[0] * e_scale), int(e_l[1] * e_scale), int(e_l[2] * e_scale))
+
+            active_br = max(1, int(to_level if to_level > 0 else from_level))
+
+            if effect == "static" or to_level <= 0 or from_level <= 0:
+                for step in range(1, steps):
+                    if _fade_gen != gen:
+                        return
+                    k = step / float(steps)
+                    # Ease-in-out curve
+                    k = k * k * (3.0 - 2.0 * k)
+                    cur_z = [
+                        (
+                            int(s_z[i][0] + (t_z[i][0] - s_z[i][0]) * k),
+                            int(s_z[i][1] + (t_z[i][1] - s_z[i][1]) * k),
+                            int(s_z[i][2] + (t_z[i][2] - s_z[i][2]) * k),
+                        )
+                        for i in range(4)
+                    ]
+                    cur_l = (
+                        int(s_l[0] + (t_l[0] - s_l[0]) * k),
+                        int(s_l[1] + (t_l[1] - s_l[1]) * k),
+                        int(s_l[2] + (t_l[2] - s_l[2]) * k),
+                    )
+                    h.send_zones_fast(cur_z[0], cur_z[1], cur_z[2], cur_z[3], cur_l,
+                                      brightness_idx=active_br, white_balance=white_balance, force=True)
+                    time.sleep(step_delay)
+
+            if _fade_gen == gen:
+                send_led(h, effect, speed, to_level, to_zones, to_logo,
+                         white_balance=white_balance, cancel_existing_fade=False)
+        except Exception as e:
+            print("fade error:", e)
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def get_led_hw_state(h):
@@ -305,7 +397,7 @@ def charge_set(h, what, start=70, stop=80):
             raise ValueError("start must be 40-95 and below stop (<=100)")
         blk[1], blk[2], blk[3] = 1, start, stop
     ok = h.ex(bytes(blk))[0]
-    print("charge", what, f"{start}-{stop}" if what != "full" else "", "OK" if ok else "FAILED")
+    print(f"charge {what} {f'{start}-{stop}' if what != 'full' else ''} {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -316,7 +408,7 @@ def set_gpu_mux(h, target):
     blk[0] = 0x16
     blk[1] = val
     ok = h.ex(bytes(blk))[0]
-    print("gpu_mux ->", target, "OK" if ok else "FAILED")
+    print(f"gpu_mux -> {target} {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -340,7 +432,7 @@ def set_kbd_locks(h, fn_lock, win_lock, swap_win_fn):
     blk = bytearray(256)
     blk[0], blk[1], blk[2], blk[3] = 0x19, b36, b37, b38
     ok = h.ex(bytes(blk))[0]
-    print(f"kbd_locks fn={int(fn_lock)} win={int(win_lock)} swap={int(swap_win_fn)}", "OK" if ok else "FAILED")
+    print(f"kbd_locks fn={int(fn_lock)} win={int(win_lock)} swap={int(swap_win_fn)} {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -352,7 +444,7 @@ def set_camera(h, on):
     v = 1 if on else 0
     h.appset(1, 6, v)
     ok = h.set(0x22, bytes([v, 0, 0, 0]))
-    print("camera", "ON" if on else "OFF", "OK" if ok else "FAILED")
+    print(f"camera {'ON' if on else 'OFF'} {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -362,7 +454,7 @@ def get_quiet_refresh_saver(h):
 
 def set_quiet_refresh_saver(h, on):
     h.appset(1, 28, 1 if on else 0)
-    print("quiet_refresh_saver", "ON" if on else "OFF")
+    print(f"quiet_refresh_saver {'ON' if on else 'OFF'}")
     return True
 
 
@@ -397,14 +489,7 @@ def status(h):
         "gpu_awake": gpu_awake,
         "hw_mode": hw_mode,
         "mode_byte": int(b[26]),
-        "raw": b[:32],
     }
-
-
-def print_status(h):
-    s = status(h)
-    gtxt = f"{s['gpu']} C" if s["gpu"] is not None else "Sleep"
-    print(f"CPU {s['cpu']} C | GPU {gtxt} | CPU fan {s['fan1']} rpm | GPU fan {s['fan2']} rpm")
 
 
 # ---------------------------------------------------------------- Windows Display & Idle Helpers
@@ -513,7 +598,7 @@ def set_refresh_rate(hz):
         dm.dmFields = 0x400000
         r = u32.ChangeDisplaySettingsW(ctypes.byref(dm), 0x01)
         ok = (r == 0)
-        print(f"refresh_rate -> {hz} Hz", "OK" if ok else f"FAILED (code {r})")
+        print(f"refresh_rate -> {hz} Hz {'OK' if ok else f'FAILED ({r})'}")
         return ok
     except Exception as e:
         print("refresh_rate error:", e)
@@ -545,7 +630,7 @@ STATE_PATH = os.path.join(DATA_DIR, "state.json")
 
 
 def default_led(on=True, zones=None, logo="00d4ff", effect="static", fx_mode="off",
-                brightness=4, speed=3, wb=True, sens=1.5, fx_fps=10):
+                brightness=4, speed=3, wb=True, sens=1.5, fx_fps=10, smooth_fade=True):
     return {
         "on": bool(on),
         "effect": effect,
@@ -557,6 +642,7 @@ def default_led(on=True, zones=None, logo="00d4ff", effect="static", fx_mode="of
         "white_balance": bool(wb),
         "sens": float(sens),
         "fx_fps": int(fx_fps),
+        "smooth_fade": bool(smooth_fade),
     }
 
 
@@ -573,9 +659,9 @@ def default_rgb_presets():
     return (
         ["Pure White", "Cyber Dual", "Nitro Red"],
         {
-            "Pure White": default_led(zones=["ffffff", "ffffff", "ffffff", "ffffff"], logo="00d4ff", wb=True),
+            "Pure White": default_led(zones=["ffffff"] * 4, logo="00d4ff", wb=True),
             "Cyber Dual": default_led(zones=["ff0078", "a855f7", "00d4ff", "00d4ff"], logo="ff0078", wb=True),
-            "Nitro Red": default_led(zones=["ff1744", "ff1744", "ff1744", "ff1744"], logo="ff1744", wb=True),
+            "Nitro Red": default_led(zones=["ff1744"] * 4, logo="ff1744", wb=True),
         },
     )
 
@@ -586,7 +672,7 @@ def default_state():
     night = default_snapshot(mode="quiet", fan="auto", led=default_led(brightness=1, zones=["ff9933"] * 4, logo="ff9933"))
     rgb_order, rgb_map = default_rgb_presets()
     return {
-        "version": 2,
+        "version": 3,
         "active_profile": "Daily",
         "profile_order": ["Daily", "Gaming", "Night"],
         "profiles": {"Daily": daily, "Gaming": gaming, "Night": night},
@@ -602,6 +688,7 @@ def default_state():
             "battery_mode": "quiet",
             "idle_dim_mins": 0,
             "boot_led": True,
+            "toast_osd": True,
         },
     }
 
@@ -619,10 +706,11 @@ def load_state(path=None):
                     st[k] = saved[k]
             if isinstance(saved.get("settings"), dict):
                 st["settings"].update(saved["settings"])
-            # Ensure newer keys (like fx_fps) exist on migrated v2 states
             st["last_state"].setdefault("led", {}).setdefault("fx_fps", 10)
+            st["last_state"]["led"].setdefault("smooth_fade", True)
             for p in st["profiles"].values():
                 p.setdefault("led", {}).setdefault("fx_fps", 10)
+                p["led"].setdefault("smooth_fade", True)
             if not st.get("rgb_preset_order") or not st.get("rgb_presets"):
                 order, presets = default_rgb_presets()
                 st["rgb_preset_order"] = order
@@ -631,26 +719,6 @@ def load_state(path=None):
             return st
         except Exception as e:
             print("load_state error, using defaults:", e)
-    if os.path.exists(PROFILE_PATH):
-        try:
-            with open(PROFILE_PATH, encoding="utf-8") as f:
-                old = json.load(f)
-            ls = st["last_state"]
-            if old.get("mode"):
-                ls["mode"] = old["mode"]
-            if old.get("fan"):
-                ls["fan"] = "auto" if old["fan"] == "default" else old["fan"]
-            if isinstance(old.get("led"), dict):
-                ls["led"].update(old["led"])
-                ls["led"]["on"] = ls["led"].get("brightness", 4) > 0
-            if isinstance(old.get("charge"), dict):
-                ls["charge"] = old["charge"]
-            for k in ("block_cc", "reapply_on_wake", "auto_power", "ac_mode", "battery_mode"):
-                if k in old:
-                    st["settings"][k] = old[k]
-            st["profiles"]["Daily"] = json.loads(json.dumps(ls))
-        except Exception:
-            pass
     return st
 
 
@@ -665,7 +733,6 @@ def save_state(st, path=None):
 
 def apply_snapshot(h, snap, wait=True, skip_mode=False):
     if wait:
-        # Gentle 1-second check loop until BIOS DCHU driver answers
         for _ in range(45):
             if h.get_buffer(0x0C)[0] == 12:
                 break
@@ -701,19 +768,7 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
             charge_set(h, "limit", int(c.get("start", 70)), int(c.get("stop", 80)))
 
 
-def save_profile(p, path=None):
-    save_state(p, path or PROFILE_PATH)
-
-
-def load_profile(path=None):
-    return load_state().get("last_state", default_snapshot())
-
-
-def apply_profile(h, p, wait=True):
-    apply_snapshot(h, p, wait=wait)
-
-
-# ---------------------------------------------------------------- Autostart Task (3s delay)
+# ---------------------------------------------------------------- Autostart Task (NitroZone, 3s)
 def is_autostart_enabled():
     if os.name != "nt":
         return False
@@ -721,7 +776,7 @@ def is_autostart_enabled():
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
-             "if (Get-ScheduledTask -TaskName 'NitroControl' -ErrorAction SilentlyContinue) { 'ON' } else { 'OFF' }"],
+             "if (Get-ScheduledTask -TaskName 'NitroZone' -ErrorAction SilentlyContinue) { 'ON' } else { 'OFF' }"],
             capture_output=True, text=True, creationflags=flags
         )
         return "ON" in (r.stdout or "")
@@ -730,9 +785,12 @@ def is_autostart_enabled():
 
 
 def autostart(on, dll=None):
-    task = "NitroControl"
+    task = "NitroZone"
     q = lambda x: x.replace("'", "''")
-    cleanup = "Unregister-ScheduledTask -TaskName 'NitroApply' -Confirm:$false -ErrorAction SilentlyContinue; "
+    cleanup = (
+        "Unregister-ScheduledTask -TaskName 'NitroApply' -Confirm:$false -ErrorAction SilentlyContinue; "
+        "Unregister-ScheduledTask -TaskName 'NitroControl' -Confirm:$false -ErrorAction SilentlyContinue; "
+    )
     if on:
         if getattr(sys, "frozen", False):
             exe, args, here = sys.executable, "--minimized", app_dir()
@@ -758,30 +816,5 @@ def autostart(on, dll=None):
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, creationflags=flags)
-    print("autostart", "ON" if on else "OFF", "OK" if r.returncode == 0 else "FAILED: " + (r.stderr or r.stdout).strip())
+    print(f"autostart {'ON' if on else 'OFF'} {'OK' if r.returncode == 0 else 'FAILED: ' + (r.stderr or r.stdout).strip()}")
     return r.returncode == 0
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dll", default=os.environ.get("NITRO_DLL", os.path.join(app_dir(), "InsydeDCHU.dll")))
-    ap.add_argument("--dry", action="store_true")
-    sub = ap.add_subparsers(dest="c", required=True)
-    sub.add_parser("probe")
-    sub.add_parser("status")
-    sub.add_parser("apply")
-    au = sub.add_parser("autostart")
-    au.add_argument("state", choices=["on", "off"])
-    a = ap.parse_args()
-    if a.c == "autostart":
-        autostart(a.state == "on", a.dll)
-        return
-    h = DryRun() if a.dry else Dchu(a.dll)
-    if a.c in ("probe", "status"):
-        print_status(h)
-    elif a.c == "apply":
-        apply_snapshot(h, load_state()["last_state"], wait=not a.dry)
-
-
-if __name__ == "__main__":
-    main()
