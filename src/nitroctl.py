@@ -1,6 +1,6 @@
 r"""
 nitroctl.py - Verified hardware driver wrapper, built-in laptop keyboard idle monitor,
-and state/profile/RGB-preset store for NitroZone v2.0.1.
+and state/profile/RGB-preset store for NitroZone v2.0.2.
 """
 import ctypes
 from ctypes import wintypes
@@ -68,12 +68,11 @@ def find_dll():
         if os.path.exists(p):
             return p
     for p in (
-        os.environ.get("NITRO_DLL"),
         r"C:\Program Files\NitroZone\InsydeDCHU.dll",
         r"C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll",
         r"C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll",
     ):
-        if p and os.path.exists(p):
+        if os.path.exists(p):
             return p
     return "InsydeDCHU.dll"
 
@@ -383,6 +382,9 @@ def charge_get(h):
     blk = bytearray(256)
     blk[0] = 0x1E
     ok, out = h.ex(bytes(blk))
+    if not ok:
+        print("charge limit read FAILED (BIOS not ready)")
+        return None
     res = {"on": bool(out[0]), "start": int(out[1]), "stop": int(out[2])}
     print(f"charge limit {'ON' if res['on'] else 'OFF'}: {res['start']}%-{res['stop']}%")
     return res
@@ -923,17 +925,18 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
             time.sleep(1.0)
         else:
             print("BIOS driver not answering, trying anyway")
+    ok = True
     if not skip_mode and snap.get("mode"):
-        set_mode(h, snap["mode"])
+        ok &= set_mode(h, snap["mode"])
         time.sleep(0.2)
         fan = snap.get("fan")
         if fan and fan not in ("auto", "default"):
-            set_fan(h, fan, snap["mode"])
+            ok &= set_fan(h, fan, snap["mode"])
             time.sleep(0.15)
     led = snap.get("led")
     if led:
         lvl = led.get("brightness", 4) if led.get("on", True) else 0
-        send_led(
+        ok &= send_led(
             h,
             led.get("effect", "static"),
             led.get("speed", 3),
@@ -943,6 +946,7 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
             white_balance=bool(led.get("white_balance", True)),
         )
         time.sleep(0.15)
+    return ok
 
 
 def is_autostart_enabled():
@@ -951,46 +955,94 @@ def is_autostart_enabled():
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "if (Get-ScheduledTask -TaskName 'NitroZone' -ErrorAction SilentlyContinue) { 'ON' } else { 'OFF' }"],
+            ["schtasks", "/query", "/tn", "NitroZone"],
             capture_output=True, text=True, creationflags=flags
         )
-        return "ON" in (r.stdout or "")
+        return r.returncode == 0
     except Exception:
         return False
 
 
 def autostart(on, dll=None):
-    task = "NitroZone"
-    q = lambda x: x.replace("'", "''")
-    cleanup = (
-        "Unregister-ScheduledTask -TaskName 'NitroApply' -Confirm:$false -ErrorAction SilentlyContinue; "
-        "Unregister-ScheduledTask -TaskName 'NitroControl' -Confirm:$false -ErrorAction SilentlyContinue; "
-    )
-    if on:
-        if getattr(sys, "frozen", False):
-            exe, args, here = sys.executable, "--minimized", app_dir()
-        else:
-            exe = sys.executable
-            pw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-            if os.path.exists(pw):
-                exe = pw
-            here = app_dir()
-            args = f'"{os.path.join(here, "nitro_tray.py")}" --minimized'
-        ps = (
-            cleanup
-            + f"$a=New-ScheduledTaskAction -Execute '{q(exe)}' -Argument '{q(args)}' -WorkingDirectory '{q(here)}'; "
-            + "$u=\"$env:USERDOMAIN\\$env:USERNAME\"; "
-            + "$t=New-ScheduledTaskTrigger -AtLogOn -User $u; $t.Delay='PT3S'; "
-            + "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable "
-            + "-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
-            + "$p=New-ScheduledTaskPrincipal -UserId $u -RunLevel Highest -LogonType Interactive; "
-            + f"Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null"
-        )
-    else:
-        ps = cleanup + f"Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false -ErrorAction SilentlyContinue"
+    if os.name != "nt":
+        return False
+    import tempfile
+    from xml.sax.saxutils import escape as xml_escape
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, creationflags=flags)
-    print(f"autostart {'ON' if on else 'OFF'} {'OK' if r.returncode == 0 else 'FAILED: ' + (r.stderr or r.stdout).strip()}")
-    return r.returncode == 0
+    for old_task in ("NitroApply", "NitroControl"):
+        subprocess.run(["schtasks", "/delete", "/tn", old_task, "/f"], capture_output=True, creationflags=flags)
+
+    if not on:
+        r = subprocess.run(["schtasks", "/delete", "/tn", "NitroZone", "/f"], capture_output=True, text=True, creationflags=flags)
+        ok = r.returncode == 0 or not is_autostart_enabled()
+        print(f"autostart OFF {'OK' if ok else 'FAILED: ' + (r.stderr or r.stdout).strip()}")
+        return ok
+
+    if getattr(sys, "frozen", False):
+        exe, args, here = sys.executable, "--minimized", app_dir()
+    else:
+        exe = sys.executable
+        pw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(pw):
+            exe = pw
+        here = app_dir()
+        args = f'"{os.path.join(here, "nitro_tray.py")}" --minimized'
+
+    dom = os.environ.get("USERDOMAIN", "")
+    usr = os.environ.get("USERNAME", "")
+    user_id = f"{dom}\\{usr}" if dom else usr
+
+    task_xml = (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <Triggers>\n'
+        '    <LogonTrigger>\n'
+        '      <Enabled>true</Enabled>\n'
+        '      <Delay>PT3S</Delay>\n'
+        f'      <UserId>{xml_escape(user_id)}</UserId>\n'
+        '    </LogonTrigger>\n'
+        '  </Triggers>\n'
+        '  <Principals>\n'
+        '    <Principal id="Author">\n'
+        f'      <UserId>{xml_escape(user_id)}</UserId>\n'
+        '      <LogonType>InteractiveToken</LogonType>\n'
+        '      <RunLevel>HighestAvailable</RunLevel>\n'
+        '    </Principal>\n'
+        '  </Principals>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <Enabled>true</Enabled>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        f'      <Command>{xml_escape(exe)}</Command>\n'
+        f'      <Arguments>{xml_escape(args)}</Arguments>\n'
+        f'      <WorkingDirectory>{xml_escape(here)}</WorkingDirectory>\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    )
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", encoding="utf-16", delete=False) as tf:
+            tf.write(task_xml)
+            tmp_path = tf.name
+        r = subprocess.run(
+            ["schtasks", "/create", "/tn", "NitroZone", "/xml", tmp_path, "/f"],
+            capture_output=True, text=True, creationflags=flags
+        )
+        ok = (r.returncode == 0)
+        print(f"autostart ON {'OK' if ok else 'FAILED: ' + (r.stderr or r.stdout).strip()}")
+        return ok
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

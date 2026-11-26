@@ -11,3 +11,4 @@ __pycache__/
 
 # Proprietary vendor DLL (keep local; don't upload to GitHub)
 *.dll
+*.md

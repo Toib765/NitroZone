@@ -1,9 +1,4 @@
-"""
-nitro_fx.py - Crash-Safe, Low-CPU Live FX Engine for Nitro Control v2.1.
-- Reuses the single shared Dchu handle from nitroctl.py (no duplicate DLL instance)
-- Adjustable FPS smoothness (4..15 FPS) so user can trade CPU vs smoothness live
-- 0.0% CPU when idle via OS threading.Event sleep
-"""
+
 import colorsys
 import math
 import threading

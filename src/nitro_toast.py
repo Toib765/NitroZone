@@ -1,7 +1,3 @@
-"""
-nitro_toast.py - Subtle, non-focus-stealing Win32 on-screen toast pill for NitroZone v1.1.
-Uses pure ctypes Win32 + Windows 11 DWM rounded corners (0% CPU when idle, never steals game focus).
-"""
 import ctypes
 from ctypes import wintypes
 import os

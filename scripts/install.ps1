@@ -4,7 +4,7 @@ $SrcDist = Join-Path $Root "dist\NitroZone"
 $Dest = "C:\Program Files\NitroZone"
 $Exe = Join-Path $Dest "NitroZone.exe"
 
-Write-Host "-- NitroZone v1.1 Installer --" -ForegroundColor Cyan
+Write-Host "-- NitroZone v2.0.2 Installer --" -ForegroundColor Cyan
 
 if (-not (Test-Path (Join-Path $SrcDist "NitroZone.exe"))) {
     Write-Host "ERROR: dist\NitroZone\NitroZone.exe not found. Run build.bat first." -ForegroundColor Red
@@ -66,7 +66,7 @@ $sc.WorkingDirectory = $Dest
 $sc.IconLocation = $Exe
 $sc.Save()
 
-Write-Host "`nInstalled NitroZone v1.1 cleanly!" -ForegroundColor Green
+Write-Host "`nInstalled NitroZone v2.0.2 cleanly!" -ForegroundColor Green
 Write-Host "Starting NitroZone in the system tray now..."
 Start-ScheduledTask -TaskName "NitroZone"
 Write-Host "Your settings & profiles are preserved in %APPDATA%\nitro\state.json."
