@@ -1,5 +1,6 @@
 r"""
-nitroctl.py - Verified hardware driver wrapper + state/profile/RGB-preset store for NitroZone v2.0.
+nitroctl.py - Verified hardware driver wrapper, built-in laptop keyboard idle monitor,
+and state/profile/RGB-preset store for NitroZone v2.0.1.
 """
 import ctypes
 from ctypes import wintypes
@@ -23,7 +24,6 @@ _TABLE_PERF = bytes.fromhex(
 )
 assert len(_TABLE_PERF) == 256
 POWER_ID = {"ent": 3, "perf": 2}
-# All modes now default to 0x00 (Auto fan) instead of forcing Custom fan on Performance
 MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x00)}
 ID_TO_MODE = {4: "quiet", 3: "ent", 2: "perf"}
 TURBO_BYTE = 0x42
@@ -253,7 +253,6 @@ def set_mode(h, name):
         ok = h.set(0x79, bytes([mbyte, 0, 0, 0x19]))
         ok &= h.set(0x79, bytes([0, 0, 0, 0x0E]))
         ok &= h.set(0x79, bytes([fbyte, 0, 0, 0x01]))
-    # Clear saved fan overrides so Performance (and all other modes) cleanly default to Auto
     h.appset(4, 5, 0)
     h.appset(4, 72, 0)
     h.appset(4, 76, 0)
@@ -292,7 +291,8 @@ def set_boot_effect(h, on):
 
 
 # ---------------------------------------------------------------- Lighting & Smooth Fade
-def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True, cancel_existing_fade=True):
+def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True,
+             cancel_existing_fade=True, update_appset=True):
     if cancel_existing_fade:
         cancel_fade()
     eff = EFFECTS[effect] if isinstance(effect, str) else effect
@@ -301,7 +301,7 @@ def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True, c
     zones = [bytes(calibrate_rgb_tuple(z, white_balance)) for z in zones_raw]
     logo = bytes(calibrate_rgb_tuple(logo_raw, white_balance))
     ok, _ = h.ex(led_block(eff, speed, level, zones, logo))
-    if ok:
+    if ok and update_appset:
         if level <= 0:
             h.appset(2, 80, 0)
         else:
@@ -313,12 +313,14 @@ def send_led(h, effect, speed, level, zones_hex, logo_hex, white_balance=True, c
             for k, c in zip(ZONE_KEYS, zones):
                 h.appset(2, k, c)
             h.appset(2, LOGO_KEY, logo)
-    print(f"led {effect} speed={speed} bright={level} wb={int(white_balance)} {'OK' if ok else 'FAILED'}")
+    if update_appset:
+        print(f"led {effect} speed={speed} bright={level} wb={int(white_balance)} {'OK' if ok else 'FAILED'}")
     return ok
 
 
 def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_level,
-                    effect="static", speed=3, white_balance=True, steps=6, step_delay=0.042):
+                    effect="static", speed=3, white_balance=True, steps=6, step_delay=0.042,
+                    update_appset=True):
     gen = cancel_fade()
 
     def _run():
@@ -362,7 +364,8 @@ def smooth_fade_led(h, from_zones, from_logo, from_level, to_zones, to_logo, to_
 
             if _fade_gen == gen:
                 send_led(h, effect, speed, to_level, to_zones, to_logo,
-                         white_balance=white_balance, cancel_existing_fade=False)
+                         white_balance=white_balance, cancel_existing_fade=False,
+                         update_appset=update_appset)
         except Exception as e:
             print("fade error:", e)
 
@@ -375,7 +378,7 @@ def get_led_hw_state(h):
     return {"on": on, "brightness": max(1, min(4, br)) if br else 4}
 
 
-# ---------------------------------------------------------------- Charge Limit
+# ---------------------------------------------------------------- Charge Limit (Manual Only)
 def charge_get(h):
     blk = bytearray(256)
     blk[0] = 0x1E
@@ -467,14 +470,16 @@ def status(h):
     gpu_raw = int(b[21])
     gpu_temp = None if (not gpu_awake and gpu_raw == 0x14) else gpu_raw
 
+    # ReadAppSettings(1,1) is authoritative for Power Mode (b[26]==0x04 is the Custom fan flag, not Performance)
     hw_id = h.read_appset(1, 1, 1)[0]
     hw_mode = ID_TO_MODE.get(hw_id)
-    if b[26] == 0x80:
-        hw_mode = "quiet"
-    elif b[26] == 0x02:
-        hw_mode = "ent"
-    elif b[26] in (0x04, 0x08):
-        hw_mode = "perf"
+    if not hw_mode:
+        if b[26] == 0x80:
+            hw_mode = "quiet"
+        elif b[26] == 0x02:
+            hw_mode = "ent"
+        elif b[26] == 0x08:
+            hw_mode = "perf"
 
     return {
         "ret": r,
@@ -490,7 +495,7 @@ def status(h):
     }
 
 
-# ---------------------------------------------------------------- Windows Display & Idle Helpers
+# ---------------------------------------------------------------- Windows Display Helpers
 class _DISPLAY_DEVICEW(ctypes.Structure):
     _fields_ = [
         ("cb", wintypes.DWORD),
@@ -603,22 +608,197 @@ def set_refresh_rate(hz):
         return False
 
 
-class _LASTINPUTINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+# ---------------------------------------------------------------- Built-in Laptop Keyboard Idle Monitor (0% CPU Raw Input)
+class _RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [
+        ("usUsagePage", ctypes.c_ushort),
+        ("usUsage", ctypes.c_ushort),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTarget", wintypes.HWND),
+    ]
 
 
-def get_idle_seconds():
-    if os.name != "nt":
-        return 0.0
-    try:
-        lii = _LASTINPUTINFO()
-        lii.cbSize = ctypes.sizeof(lii)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-            tick = ctypes.windll.kernel32.GetTickCount()
-            return max(0.0, ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0)
-    except Exception:
-        pass
-    return 0.0
+class _RAWINPUTDEVICELIST(ctypes.Structure):
+    _fields_ = [("hDevice", wintypes.HANDLE), ("dwType", wintypes.DWORD)]
+
+
+class _RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [
+        ("dwType", wintypes.DWORD),
+        ("dwSize", wintypes.DWORD),
+        ("hDevice", wintypes.HANDLE),
+        ("wParam", wintypes.WPARAM),
+    ]
+
+
+class LaptopKeyboardMonitor:
+    """
+    Tracks idle time strictly from the built-in laptop keyboard via Win32 Raw Input (WM_INPUT).
+    Ignores mouse, touchpad, gamepad, and external USB/BT keyboards (when an ACPI built-in keyboard exists).
+    Never reads key codes (header-only) and blocks in GetMessageW at 0.0% CPU when idle.
+    """
+    def __init__(self, on_activity=None):
+        self._on_activity = on_activity
+        self._last_key_t = time.monotonic()
+        self._hwnd = None
+        self._wndproc = None
+        self._has_acpi_kbd = False
+        self._dev_cache = {}
+        self.mode_desc = "unavailable"
+        if os.name == "nt":
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def touch(self):
+        self._last_key_t = time.monotonic()
+
+    def idle_seconds(self):
+        return max(0.0, time.monotonic() - self._last_key_t)
+
+    def stop(self):
+        if os.name == "nt" and self._hwnd:
+            try:
+                u32 = ctypes.windll.user32
+                u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                u32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+
+    @staticmethod
+    def _dev_name(u32, hdev):
+        cnt = wintypes.UINT(512)
+        buf = ctypes.create_unicode_buffer(512)
+        r = u32.GetRawInputDeviceInfoW(ctypes.c_void_p(hdev), 0x20000007, buf, ctypes.byref(cnt))
+        if r == 0xFFFFFFFF or r == 0:
+            return ""
+        return buf.value.upper()
+
+    @staticmethod
+    def _is_acpi_path(name):
+        return ("ACPI#" in name) or ("PNP0303" in name) or ("I8042" in name)
+
+    def _is_laptop_kbd(self, u32, hdev):
+        if not hdev:
+            return False  # Ignore synthetic/software-injected input
+        key = int(hdev)
+        cached = self._dev_cache.get(key)
+        if cached is not None:
+            return cached
+        name = self._dev_name(u32, key)
+        if self._has_acpi_kbd:
+            ok = self._is_acpi_path(name)
+        else:
+            ok = bool(name) and ("ROOT#" not in name) and ("RDP_" not in name)
+        self._dev_cache[key] = ok
+        return ok
+
+    def _scan_devices(self, u32):
+        cnt = wintypes.UINT(0)
+        sz = ctypes.sizeof(_RAWINPUTDEVICELIST)
+        u32.GetRawInputDeviceList(None, ctypes.byref(cnt), sz)
+        if cnt.value == 0:
+            return
+        arr = (_RAWINPUTDEVICELIST * cnt.value)()
+        got = u32.GetRawInputDeviceList(arr, ctypes.byref(cnt), sz)
+        if got == 0xFFFFFFFF:
+            return
+        acpi_found = False
+        for i in range(got):
+            if arr[i].dwType == 1:  # RIM_TYPEKEYBOARD
+                nm = self._dev_name(u32, arr[i].hDevice)
+                if self._is_acpi_path(nm):
+                    acpi_found = True
+                    break
+        self._has_acpi_kbd = acpi_found
+        self.mode_desc = "built-in ACPI laptop keyboard" if acpi_found else "hardware keyboards (no ACPI PS/2 found)"
+        print(f"keyboard idle tracker: {self.mode_desc}")
+
+    def _run(self):
+        try:
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            class _WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HICON),
+                ]
+
+            u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.DefWindowProcW.restype = ctypes.c_ssize_t
+            u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+            u32.RegisterClassExW.restype = wintypes.ATOM
+            u32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+            ]
+            u32.CreateWindowExW.restype = wintypes.HWND
+            u32.DestroyWindow.argtypes = [wintypes.HWND]
+            u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            u32.GetMessageW.restype = wintypes.BOOL
+            u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            u32.PostQuitMessage.argtypes = [ctypes.c_int]
+            u32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(_RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+            u32.RegisterRawInputDevices.restype = wintypes.BOOL
+            u32.GetRawInputDeviceList.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+            u32.GetRawInputDeviceList.restype = wintypes.UINT
+            u32.GetRawInputData.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+            u32.GetRawInputData.restype = wintypes.UINT
+            u32.GetRawInputDeviceInfoW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+            u32.GetRawInputDeviceInfoW.restype = wintypes.UINT
+            k32.GetModuleHandleW.restype = wintypes.HMODULE
+
+            self._scan_devices(u32)
+
+            hdr = _RAWINPUTHEADER()
+            hdr_sz = ctypes.sizeof(_RAWINPUTHEADER)
+
+            def wndproc(hwnd, msg, wp, lp):
+                if msg == 0x00FF:  # WM_INPUT
+                    sz = wintypes.UINT(hdr_sz)
+                    res = u32.GetRawInputData(ctypes.c_void_p(lp), 0x10000005, ctypes.byref(hdr), ctypes.byref(sz), hdr_sz)
+                    if res != 0xFFFFFFFF and hdr.dwType == 1 and self._is_laptop_kbd(u32, hdr.hDevice):
+                        self._last_key_t = time.monotonic()
+                        if self._on_activity:
+                            self._on_activity()
+                    return 0
+                if msg == 0x0010:  # WM_CLOSE
+                    u32.DestroyWindow(hwnd)
+                    return 0
+                if msg == 0x0002:  # WM_DESTROY
+                    u32.PostQuitMessage(0)
+                    return 0
+                return u32.DefWindowProcW(hwnd, msg, wp, lp)
+
+            self._wndproc = WNDPROC(wndproc)
+            hinst = k32.GetModuleHandleW(None)
+            cls_name = "NitroZoneKbdRawInput"
+            wc = _WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            u32.RegisterClassExW(ctypes.byref(wc))
+
+            hwnd_msg = ctypes.c_void_p(-3)  # HWND_MESSAGE
+            hwnd = u32.CreateWindowExW(0, cls_name, "", 0, 0, 0, 0, 0, hwnd_msg, None, hinst, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+
+            rid = _RAWINPUTDEVICE(0x01, 0x06, 0x00000100, hwnd)  # HID Keyboard + RIDEV_INPUTSINK
+            u32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(_RAWINPUTDEVICE))
+
+            msg_buf = wintypes.MSG()
+            while u32.GetMessageW(ctypes.byref(msg_buf), None, 0, 0) > 0:
+                u32.TranslateMessage(ctypes.byref(msg_buf))
+                u32.DispatchMessageW(ctypes.byref(msg_buf))
+        except Exception as e:
+            print("keyboard monitor error:", e)
 
 
 # ---------------------------------------------------------------- State, Profiles & RGB Presets
@@ -643,12 +823,12 @@ def default_led(on=True, zones=None, logo="00d4ff", effect="static", fx_mode="of
     }
 
 
-def default_snapshot(mode="ent", fan="auto", led=None, charge=None):
+def default_snapshot(mode="ent", fan="auto", led=None):
+    # Charge limit is intentionally excluded from snapshots & profiles (BIOS retains it independently)
     return {
         "mode": mode,
         "fan": fan,
         "led": dict(led or default_led()),
-        "charge": dict(charge or {"what": "limit", "start": 70, "stop": 80}),
     }
 
 
@@ -669,7 +849,7 @@ def default_state():
     night = default_snapshot(mode="quiet", fan="auto", led=default_led(brightness=1, zones=["ff9933"] * 4, logo="ff9933"))
     rgb_order, rgb_map = default_rgb_presets()
     return {
-        "version": 3,
+        "version": 4,
         "active_profile": "Daily",
         "profile_order": ["Daily", "Gaming", "Night"],
         "profiles": {"Daily": daily, "Gaming": gaming, "Night": night},
@@ -683,7 +863,7 @@ def default_state():
             "auto_power": False,
             "ac_mode": "ent",
             "battery_mode": "quiet",
-            "idle_dim_mins": 0,
+            "idle_dim_secs": 0,
             "boot_led": True,
             "toast_osd": True,
         },
@@ -703,9 +883,16 @@ def load_state(path=None):
                     st[k] = saved[k]
             if isinstance(saved.get("settings"), dict):
                 st["settings"].update(saved["settings"])
+                # Migrate legacy idle_dim_mins -> idle_dim_secs
+                if "idle_dim_secs" not in saved["settings"] and "idle_dim_mins" in saved["settings"]:
+                    st["settings"]["idle_dim_secs"] = int(saved["settings"]["idle_dim_mins"]) * 60
+                st["settings"].pop("idle_dim_mins", None)
+            # Strip legacy charge field from last_state & profiles so BIOS charge limit is never touched automatically
+            st["last_state"].pop("charge", None)
             st["last_state"].setdefault("led", {}).setdefault("fx_fps", 10)
             st["last_state"]["led"].setdefault("smooth_fade", True)
             for p in st["profiles"].values():
+                p.pop("charge", None)
                 p.setdefault("led", {}).setdefault("fx_fps", 10)
                 p["led"].setdefault("smooth_fade", True)
             if not st.get("rgb_preset_order") or not st.get("rgb_presets"):
@@ -756,12 +943,6 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False):
             white_balance=bool(led.get("white_balance", True)),
         )
         time.sleep(0.15)
-    c = snap.get("charge")
-    if c:
-        if c.get("what") == "full":
-            charge_set(h, "full")
-        elif c.get("what") == "limit":
-            charge_set(h, "limit", int(c.get("start", 70)), int(c.get("stop", 80)))
 
 
 def is_autostart_enabled():

@@ -1,5 +1,5 @@
 r"""
-nitro_tray.py - NitroZone v2.0 (Native PySide6 Qt UI + QSystemTrayIcon + Win32 OSD Toast).
+nitro_tray.py - NitroZone v2.0.1 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
 """
 import ctypes
 import faulthandler
@@ -12,7 +12,7 @@ import time
 import traceback
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QColor, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,7 +38,7 @@ import nitroctl as n
 import nitro_toast
 import nitro_widgets as w
 
-VERSION = "2.0"
+VERSION = "2.0.1"
 DLL_PATH = n.find_dll()
 DATA_DIR = n.DATA_DIR
 _IS_WIN = (os.name == "nt")
@@ -157,22 +157,37 @@ class SignalBridge(QObject):
 
 
 class LogCapture:
+    """Line-buffered, timestamped stdout capture for the Activity Log terminal."""
     def __init__(self, bridge):
         self._bridge = bridge
         self._lines = []
+        self._partial = ""
         self._lock = threading.Lock()
 
     def write(self, s):
         if not s:
             return
+        emitted = []
         with self._lock:
-            self._lines.append(s)
-            if len(self._lines) > 300:
-                self._lines = self._lines[-180:]
-        self._bridge.log_line.emit(s)
+            self._partial += s
+            while "\n" in self._partial:
+                line, self._partial = self._partial.split("\n", 1)
+                if line.strip():
+                    stamped = f"[{time.strftime('%H:%M:%S')}] {line}\n"
+                    self._lines.append(stamped)
+                    emitted.append(stamped)
+            if len(self._lines) > 400:
+                self._lines = self._lines[-250:]
+        for line in emitted:
+            self._bridge.log_line.emit(line)
 
     def flush(self):
         pass
+
+    def clear(self):
+        with self._lock:
+            self._lines.clear()
+            self._partial = ""
 
     def dump(self):
         with self._lock:
@@ -196,6 +211,8 @@ class NitroCore:
         self.store = n.load_state()
         self.toast.enabled = bool(self.store["settings"].get("toast_osd", True))
 
+        # Charge limit lives independently from modes/profiles (BIOS saves it natively)
+        self.charge_state = {"what": "limit", "start": 70, "stop": 80}
         self.kbd_locks = {"fn_lock": True, "win_lock": False, "swap_win_fn": False}
         self.camera_on = True
         self.quiet_hz = False
@@ -208,6 +225,10 @@ class NitroCore:
         self._last_led_sent = self._current_led_state()
         self._save_timer = None
         self._idle_dimmed = False
+        self._idle_lock = threading.Lock()
+
+        # Built-in laptop keyboard Raw Input monitor (0% idle CPU, instant wake)
+        self.kbd_mon = n.LaptopKeyboardMonitor(on_activity=self._on_laptop_kbd_activity)
 
         try:
             self.h = n.Dchu(self.dll_path)
@@ -239,9 +260,9 @@ class NitroCore:
             self.quiet_hz = n.get_quiet_refresh_saver(self.h)
             ch = n.charge_get(self.h)
             if ch["on"]:
-                self._ls()["charge"] = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
+                self.charge_state = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
             else:
-                self._ls()["charge"] = {"what": "full"}
+                self.charge_state = {"what": "full", "start": ch["start"] or 70, "stop": ch["stop"] or 80}
         except Exception as e:
             print("HW toggle sync note:", e)
 
@@ -258,11 +279,32 @@ class NitroCore:
         except Exception as e:
             print("save_state error:", e)
 
+    # ---------------------------------------------------------------- Built-in Laptop Keyboard Idle Wake
+    def _on_laptop_kbd_activity(self):
+        """Called instantly from Raw Input thread whenever the built-in laptop keyboard is pressed."""
+        if not self._idle_dimmed:
+            return
+        with self._idle_lock:
+            if not self._idle_dimmed:
+                return
+            self._idle_dimmed = False
+        threading.Thread(target=self._wake_from_idle_dim, daemon=True).start()
+
+    def _wake_from_idle_dim(self):
+        if not self.h or not self._led().get("on", True):
+            return
+        print("laptop keyboard activity -> waking backlight")
+        if self.fx:
+            self.fx.idle_dimmed = False
+            self.h.reset_fx_cache()
+        if self._led().get("fx_mode", "off") == "off":
+            self._apply_hw_led(fade=True, update_appset=False)
+
     # ---------------------------------------------------------------- Actions
     def set_power_mode(self, mode, notify=True):
         ls = self._ls()
         ls["mode"] = mode
-        ls["fan"] = "auto"  # Performance & all modes cleanly default to Auto fan
+        ls["fan"] = "auto"
         if self.h:
             n.set_mode(self.h, mode)
         if notify:
@@ -288,22 +330,22 @@ class NitroCore:
         return True, ""
 
     def set_charge(self, what, start=70, stop=80, notify=True):
+        """Manual-only BIOS charge limit write (never invoked by boot, wake, or profiles)."""
         if what == "limit":
             start, stop = int(start), int(stop)
             if start >= stop:
                 return False, "Start % must be lower than Stop %."
-            self._ls()["charge"] = {"what": "limit", "start": start, "stop": stop}
+            self.charge_state = {"what": "limit", "start": start, "stop": stop}
             if self.h:
                 n.charge_set(self.h, "limit", start, stop)
             if notify:
                 self.toast.show("Battery Limit ON", f"Charges {start}% – {stop}%", "#22c55e")
         else:
-            self._ls()["charge"] = {"what": "full"}
+            self.charge_state = {"what": "full", "start": self.charge_state.get("start", 70), "stop": self.charge_state.get("stop", 80)}
             if self.h:
                 n.charge_set(self.h, "full")
             if notify:
                 self.toast.show("Battery Full Charge", "Charging up to 100%", "#f59e0b")
-        self.schedule_save()
         self.bridge.state_changed.emit()
         return True, ""
 
@@ -311,9 +353,9 @@ class NitroCore:
         if self.h:
             ch = n.charge_get(self.h)
             if ch["on"]:
-                self._ls()["charge"] = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
+                self.charge_state = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
             else:
-                self._ls()["charge"] = {"what": "full"}
+                self.charge_state = {"what": "full", "start": ch["start"] or 70, "stop": ch["stop"] or 80}
             self.bridge.state_changed.emit()
 
     def switch_gpu_mux(self, target):
@@ -369,6 +411,10 @@ class NitroCore:
         self.store["settings"][key] = val
         if key == "toast_osd":
             self.toast.enabled = bool(val)
+        elif key == "idle_dim_secs":
+            self.kbd_mon.touch()
+            if int(val) == 0 and self._idle_dimmed:
+                self._on_laptop_kbd_activity()
         self.schedule_save()
         self.bridge.state_changed.emit()
 
@@ -421,7 +467,7 @@ class NitroCore:
         if self.fx and self.fx.mode != "off":
             self.fx.set_mode("off")
 
-    def _apply_hw_led(self, fade=False):
+    def _apply_hw_led(self, fade=False, update_appset=True):
         if not self.h:
             return
         led = self._led()
@@ -438,14 +484,22 @@ class NitroCore:
             n.smooth_fade_led(
                 self.h, prev["zones"], prev["logo"], prev["level"],
                 zones, logo, lvl, effect=eff, speed=sp, white_balance=wb,
+                update_appset=update_appset,
             )
         else:
-            n.send_led(self.h, eff, sp, lvl, zones, logo, white_balance=wb)
+            n.send_led(self.h, eff, sp, lvl, zones, logo, white_balance=wb, update_appset=update_appset)
 
         self._last_led_sent = {"zones": list(zones), "logo": logo, "level": lvl}
         self.fx_status = "LEDs Off" if lvl == 0 else f"Hardware: {eff.title()}"
 
+    def _reset_idle_for_manual_led(self):
+        self._idle_dimmed = False
+        self.kbd_mon.touch()
+        if self.fx:
+            self.fx.idle_dimmed = False
+
     def set_led_colors(self, zones, logo, smooth=False):
+        self._reset_idle_for_manual_led()
         led = self._led()
         led["zones"] = [c.lstrip("#").lower() for c in zones]
         led["logo"] = logo.lstrip("#").lower()
@@ -459,6 +513,7 @@ class NitroCore:
         self.bridge.state_changed.emit()
 
     def set_hw_effect(self, eff):
+        self._reset_idle_for_manual_led()
         led = self._led()
         led["effect"] = eff
         led["on"] = True
@@ -470,6 +525,7 @@ class NitroCore:
         self.bridge.state_changed.emit()
 
     def set_live_fx(self, mode, notify=False):
+        self._reset_idle_for_manual_led()
         led = self._led()
         if mode == "off":
             self._stop_fx_only()
@@ -501,6 +557,7 @@ class NitroCore:
         self.bridge.state_changed.emit()
 
     def toggle_led_power(self, force_state=None, notify=True):
+        self._reset_idle_for_manual_led()
         led = self._led()
         target = (not led["on"]) if force_state is None else bool(force_state)
         led["on"] = target
@@ -530,6 +587,7 @@ class NitroCore:
     def update_led_param(self, key, val):
         led = self._led()
         if key == "brightness":
+            self._reset_idle_for_manual_led()
             br = max(0, min(4, int(val)))
             led["brightness"] = br
             led["on"] = (br > 0)
@@ -551,14 +609,14 @@ class NitroCore:
                 self._apply_hw_led(fade=False)
         elif key == "speed":
             led["speed"] = max(1, min(4, int(val)))
-            if led.get("fx_mode", "off") == "off" and led["on"]:
+            if led.get("fx_mode", "off") == "off" and led["on"] and not self._idle_dimmed:
                 self._apply_hw_led(fade=False)
         elif key == "white_balance":
             led["white_balance"] = bool(val)
             if self.fx:
                 self.fx.white_balance = bool(val)
                 self.h.reset_fx_cache()
-            if led.get("fx_mode", "off") == "off" and led["on"]:
+            if led.get("fx_mode", "off") == "off" and led["on"] and not self._idle_dimmed:
                 self._apply_hw_led(fade=False)
         elif key == "smooth_fade":
             led["smooth_fade"] = bool(val)
@@ -583,12 +641,15 @@ class NitroCore:
         prof = self.store["profiles"].get(name)
         if not prof:
             return
+        self._reset_idle_for_manual_led()
         self.store["active_profile"] = name
         prev_led = self._current_led_state()
-        self.store["last_state"] = json.loads(json.dumps(prof))
+        snap = json.loads(json.dumps(prof))
+        snap.pop("charge", None)
+        self.store["last_state"] = snap
         self._stop_fx_only()
         if self.h:
-            n.apply_snapshot(self.h, prof, wait=False)
+            n.apply_snapshot(self.h, snap, wait=False)
         led = self._led()
         fx_m = led.get("fx_mode", "off")
         if led.get("on", True) and fx_m != "off":
@@ -596,15 +657,17 @@ class NitroCore:
         elif led.get("smooth_fade", True) and led.get("effect") == "static":
             self._last_led_sent = prev_led
             self._apply_hw_led(fade=True)
-        _, acc, _, _ = w.MODE_META.get(prof.get("mode", "ent"), w.MODE_META["ent"])
-        self.toast.show(f"Profile: {name}", f"{prof.get('mode','ent').title()} • Fan {prof.get('fan','auto').title()}", acc)
+        _, acc, _, _ = w.MODE_META.get(snap.get("mode", "ent"), w.MODE_META["ent"])
+        self.toast.show(f"Profile: {name}", f"{snap.get('mode','ent').title()} • Fan {snap.get('fan','auto').title()}", acc)
         self.schedule_save()
         self.bridge.state_changed.emit()
 
     def save_global_profile(self):
         name = self.store.get("active_profile") or self.store["profile_order"][0]
         self.store["active_profile"] = name
-        self.store["profiles"][name] = json.loads(json.dumps(self._ls()))
+        snap = json.loads(json.dumps(self._ls()))
+        snap.pop("charge", None)
+        self.store["profiles"][name] = snap
         self._commit_save()
         self.toast.show(f"Saved: {name}", "Global profile updated", "#00d4ff")
         self.bridge.state_changed.emit()
@@ -626,6 +689,7 @@ class NitroCore:
         preset = self.store["rgb_presets"].get(name)
         if not preset:
             return
+        self._reset_idle_for_manual_led()
         self.store["active_rgb_preset"] = name
         self._ls()["led"] = json.loads(json.dumps(preset))
         self._stop_fx_only()
@@ -716,6 +780,7 @@ class NitroCore:
     def _supervisor_loop(self):
         last_wall = time.time()
         last_tele = 0.0
+        last_1s = 0.0
         last_5s = 0.0
         last_ac_chk = 0.0
         pw = {"last": on_ac(), "cand": None, "n": 0}
@@ -726,6 +791,29 @@ class NitroCore:
             if show_requested():
                 self.bridge.show_window.emit()
 
+            # 1-second check: Built-in laptop keyboard idle auto-dim
+            if (now_mono - last_1s) >= 1.0:
+                last_1s = now_mono
+                dim_secs = int(self.store["settings"].get("idle_dim_secs", 0))
+                if dim_secs > 0 and self._led().get("on", True):
+                    if self.kbd_mon.idle_seconds() >= dim_secs and not self._idle_dimmed:
+                        with self._idle_lock:
+                            if not self._idle_dimmed:
+                                self._idle_dimmed = True
+                                print(f"laptop keyboard idle ({dim_secs}s) -> dimming backlight")
+                                if self.fx:
+                                    self.fx.idle_dimmed = True
+                                if self.h:
+                                    prev = self._last_led_sent
+                                    n.smooth_fade_led(
+                                        self.h, prev["zones"], prev["logo"], prev["level"],
+                                        prev["zones"], prev["logo"], 0,
+                                        white_balance=bool(self._led().get("white_balance", True)),
+                                        update_appset=False,
+                                    )
+                                    self._last_led_sent["level"] = 0
+
+            # 2-second check: Live telemetry ONLY while window is visible
             if self.window_visible and self.h and (now_mono - last_tele) >= 2.0:
                 last_tele = now_mono
                 try:
@@ -748,7 +836,7 @@ class NitroCore:
                             lbl, acc, _, _ = w.MODE_META.get(s["hw_mode"], w.MODE_META["ent"])
                             self.toast.show(lbl, "Changed via Fn Hotkey", acc)
                             changed = True
-                        if self._led().get("fx_mode", "off") == "off":
+                        if self._led().get("fx_mode", "off") == "off" and not self._idle_dimmed:
                             hw_led = n.get_led_hw_state(self.h)
                             if hw_led["on"] != self._led().get("on", True):
                                 self._led()["on"] = hw_led["on"]
@@ -780,31 +868,6 @@ class NitroCore:
                     n.apply_snapshot(self.h, self._ls(), wait=True)
                 last_wall = now_wall
 
-                dim_mins = int(self.store["settings"].get("idle_dim_mins", 0))
-                if dim_mins > 0 and self._led().get("on", True):
-                    idle_s = n.get_idle_seconds()
-                    if idle_s >= dim_mins * 60 and not self._idle_dimmed:
-                        self._idle_dimmed = True
-                        if self.fx:
-                            self.fx.idle_dimmed = True
-                        if self.h:
-                            prev = self._last_led_sent
-                            n.smooth_fade_led(self.h, prev["zones"], prev["logo"], prev["level"],
-                                              prev["zones"], prev["logo"], 0,
-                                              white_balance=bool(self._led().get("white_balance", True)))
-                            self._last_led_sent["level"] = 0
-                    elif idle_s < 3.0 and self._idle_dimmed:
-                        self._idle_dimmed = False
-                        if self.fx:
-                            self.fx.idle_dimmed = False
-                            self.h.reset_fx_cache()
-                        if self._led().get("fx_mode", "off") == "off":
-                            self._apply_hw_led(fade=True)
-                elif self._idle_dimmed:
-                    self._idle_dimmed = False
-                    if self.fx:
-                        self.fx.idle_dimmed = False
-
                 if not self.window_visible and self.h:
                     try:
                         hw_id = self.h.read_appset(1, 1, 1)[0]
@@ -824,6 +887,7 @@ class NitroCore:
         self.quitting = True
         self.stop_evt.set()
         n.cancel_fade()
+        self.kbd_mon.stop()
         if self.fx:
             self.fx.stop()
         self.toast.stop()
@@ -844,7 +908,6 @@ class NitroWindow(QMainWindow):
         self.setMinimumSize(840, 620)
         self.setWindowIcon(w.make_tray_icon(core._ls().get("mode", "ent")))
 
-        # Debounce timer for Color Studio drags
         self._drag_timer = QTimer(self)
         self._drag_timer.setSingleShot(True)
         self._drag_timer.setInterval(90)
@@ -854,7 +917,6 @@ class NitroWindow(QMainWindow):
         self._build_ui()
         self._build_tray()
 
-        # Connect thread-safe signals
         bridge.state_changed.connect(self.refresh_all)
         bridge.telemetry_ready.connect(self.on_telemetry)
         bridge.fx_preview.connect(self.on_fx_preview)
@@ -862,6 +924,9 @@ class NitroWindow(QMainWindow):
         bridge.log_line.connect(self.on_log_line)
         bridge.show_window.connect(self.bring_to_front)
 
+        # Load any early boot log lines and keep cursor locked at End
+        self.log_box.setPlainText(self.core.logger.dump())
+        self.log_box.moveCursor(QTextCursor.MoveOperation.End)
         self.refresh_all()
 
     def showEvent(self, event):
@@ -902,7 +967,6 @@ class NitroWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Top Bar
         top = QFrame()
         top.setObjectName("topBar")
         tl = QHBoxLayout(top)
@@ -922,7 +986,6 @@ class NitroWindow(QMainWindow):
         ver.setObjectName("badge")
         ver.setStyleSheet("color: #94a3b8; border-radius: 10px; padding: 2px 7px;")
 
-        # Live Telemetry Pill
         pill = QFrame()
         pill.setObjectName("pill")
         pl = QHBoxLayout(pill)
@@ -959,7 +1022,6 @@ class NitroWindow(QMainWindow):
         tl.addWidget(btn_pren)
         outer.addWidget(top)
 
-        # Navigation Tabs
         nav = QHBoxLayout()
         nav.setContentsMargins(16, 10, 16, 4)
         nav.setSpacing(8)
@@ -974,10 +1036,11 @@ class NitroWindow(QMainWindow):
         nav.addStretch(1)
         outer.addLayout(nav)
 
-        # Stacked Pages
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._wrap_scroll(self._build_perf_page()))
-        self.stack.addWidget(self._wrap_scroll(self._build_led_page()))
+        self.perf_scroll = self._wrap_scroll(self._build_perf_page())
+        self.led_scroll = self._wrap_scroll(self._build_led_page())
+        self.stack.addWidget(self.perf_scroll)
+        self.stack.addWidget(self.led_scroll)
         outer.addWidget(self.stack, 1)
         self.switch_tab(0)
 
@@ -1001,7 +1064,6 @@ class NitroWindow(QMainWindow):
         lay.setContentsMargins(16, 8, 16, 16)
         lay.setSpacing(12)
 
-        # Row 1: Power & Fan
         r1 = QHBoxLayout()
         r1.setSpacing(12)
 
@@ -1030,7 +1092,6 @@ class NitroWindow(QMainWindow):
         r1.addWidget(f_card, 1)
         lay.addLayout(r1)
 
-        # Row 2: 60s Mini Sparkline Graphs
         r2 = QHBoxLayout()
         r2.setSpacing(12)
 
@@ -1055,8 +1116,8 @@ class NitroWindow(QMainWindow):
         r2.addWidget(fc, 1)
         lay.addLayout(r2)
 
-        # Row 3: Battery Charge Limit
-        cc, cl = w.make_card("Battery Charge Limit")
+        # Battery Charge Limit (Manual BIOS control — excluded from profiles/boot)
+        cc, cl = w.make_card("Battery Charge Limit (Manual Only — Saved Directly in BIOS)")
         crow = QHBoxLayout()
         crow.setSpacing(8)
         self.charge_badge = QLabel("LIMIT ON: 70-80%")
@@ -1087,7 +1148,6 @@ class NitroWindow(QMainWindow):
         cl.addLayout(crow)
         lay.addWidget(cc)
 
-        # Row 4: Hardware Switches
         hc, hl = w.make_card("Hardware Switches (Verified)")
         mux_row = QHBoxLayout()
         mux_row.setSpacing(8)
@@ -1131,7 +1191,6 @@ class NitroWindow(QMainWindow):
         hl.addLayout(tog_row)
         lay.addWidget(hc)
 
-        # Row 5: App Settings & Automation
         sc, sl = w.make_card("App Settings & Automation")
         sr1 = QHBoxLayout()
         sr1.setSpacing(16)
@@ -1175,21 +1234,27 @@ class NitroWindow(QMainWindow):
         sl.addLayout(sr2)
         lay.addWidget(sc)
 
-        # Collapsible Activity Log
+        # Collapsible Activity Log Terminal
         log_row = QHBoxLayout()
+        log_row.setSpacing(8)
         self.btn_log_toggle = QPushButton("Show Activity Log ▸")
         self.btn_log_toggle.setProperty("size", "sm")
         self.btn_log_toggle.clicked.connect(self.toggle_log)
+        self.btn_log_clear = QPushButton("Clear Log")
+        self.btn_log_clear.setProperty("size", "sm")
+        self.btn_log_clear.setVisible(False)
+        self.btn_log_clear.clicked.connect(self.clear_log)
         log_row.addWidget(self.btn_log_toggle)
+        log_row.addWidget(self.btn_log_clear)
         log_row.addStretch(1)
         lay.addLayout(log_row)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setObjectName("logBox")
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(120)
+        self.log_box.setMaximumBlockCount(400)
+        self.log_box.setMinimumHeight(140)
         self.log_box.setVisible(False)
-        self.log_box.setPlainText(self.core.logger.dump())
         lay.addWidget(self.log_box)
         lay.addStretch(1)
         return page
@@ -1201,7 +1266,6 @@ class NitroWindow(QMainWindow):
         lay.setContentsMargins(16, 8, 16, 16)
         lay.setSpacing(12)
 
-        # Master Lighting & RGB Presets
         self.fx_badge = QLabel("Hardware: Static")
         self.fx_badge.setObjectName("badge")
         self.fx_badge.setStyleSheet("color: #00d4ff;")
@@ -1216,12 +1280,13 @@ class NitroWindow(QMainWindow):
         self.sw_wb.toggled.connect(lambda v: self._upd_led("white_balance", v))
         self.sw_fade = w.ToggleSwitch("Smooth Color Fade")
         self.sw_fade.toggled.connect(lambda v: self._upd_led("smooth_fade", v))
-        ilbl = QLabel("Idle Auto-Dim (min):")
+        ilbl = QLabel("Laptop Kbd Idle Dim:")
         ilbl.setObjectName("muted")
         self.cb_idle_dim = QComboBox()
-        for val, lbl in ((0, "Off"), (1, "1"), (3, "3"), (5, "5"), (10, "10"), (15, "15")):
+        for val, lbl in ((0, "Off"), (30, "30 sec"), (60, "1 min"), (180, "3 min"),
+                         (300, "5 min"), (600, "10 min"), (900, "15 min")):
             self.cb_idle_dim.addItem(lbl, val)
-        self.cb_idle_dim.currentIndexChanged.connect(lambda: self._upd_setting("idle_dim_mins", int(self.cb_idle_dim.currentData())))
+        self.cb_idle_dim.currentIndexChanged.connect(lambda: self._upd_setting("idle_dim_secs", int(self.cb_idle_dim.currentData())))
         mr1.addWidget(self.btn_led_power)
         mr1.addWidget(self.sw_wb)
         mr1.addWidget(self.sw_fade)
@@ -1250,7 +1315,6 @@ class NitroWindow(QMainWindow):
         ml.addLayout(mr2)
         lay.addWidget(mc)
 
-        # Multi-Zone Strip
         z_tools = QWidget()
         ztl = QHBoxLayout(z_tools)
         ztl.setContentsMargins(0, 0, 0, 0)
@@ -1277,7 +1341,6 @@ class NitroWindow(QMainWindow):
         zl.addLayout(zrow)
         lay.addWidget(zc)
 
-        # Color Studio + Effects Split
         mid = QHBoxLayout()
         mid.setSpacing(12)
 
@@ -1323,7 +1386,6 @@ class NitroWindow(QMainWindow):
         mid.addWidget(ec, 9)
         lay.addLayout(mid)
 
-        # Bottom Sliders Card
         slc, sll = w.make_card("Brightness, Speed, Smoothness (FPS) & Music Sensitivity")
         sl_row = QHBoxLayout()
         sl_row.setSpacing(16)
@@ -1379,7 +1441,6 @@ class NitroWindow(QMainWindow):
         act_open.triggered.connect(self.bring_to_front)
         m.addAction(act_open)
 
-        # Global Profiles submenu
         pm = m.addMenu("Global Profiles")
         pg = QActionGroup(pm)
         for nm in c.store["profile_order"]:
@@ -1388,7 +1449,6 @@ class NitroWindow(QMainWindow):
             a.triggered.connect(lambda _=False, name=nm: c.apply_global_profile(name))
             pg.addAction(a); pm.addAction(a)
 
-        # RGB Presets submenu
         rm = m.addMenu("RGB Presets")
         rg = QActionGroup(rm)
         for nm in c.store["rgb_preset_order"]:
@@ -1432,7 +1492,7 @@ class NitroWindow(QMainWindow):
 
         m.addSeparator()
         cg = QActionGroup(m)
-        ch_w = ls.get("charge", {}).get("what", "limit")
+        ch_w = c.charge_state.get("what", "limit")
         a_lim = QAction("Charge Limit (70-80%)", m, checkable=True)
         a_lim.setChecked(ch_w == "limit")
         a_lim.triggered.connect(lambda: c.set_charge("limit", 70, 80))
@@ -1515,7 +1575,18 @@ class NitroWindow(QMainWindow):
     def toggle_log(self):
         vis = not self.log_box.isVisible()
         self.log_box.setVisible(vis)
+        self.btn_log_clear.setVisible(vis)
         self.btn_log_toggle.setText("Hide Activity Log ▾" if vis else "Show Activity Log ▸")
+        if vis:
+            self.log_box.moveCursor(QTextCursor.MoveOperation.End)
+            self.log_box.ensureCursorVisible()
+            QTimer.singleShot(30, lambda: self.perf_scroll.verticalScrollBar().setValue(
+                self.perf_scroll.verticalScrollBar().maximum()
+            ))
+
+    def clear_log(self):
+        self.core.logger.clear()
+        self.log_box.clear()
 
     # ---------------------------------------------------------------- Multi-Zone & Color Picker
     def toggle_zone(self, key):
@@ -1587,9 +1658,11 @@ class NitroWindow(QMainWindow):
         self.fx_badge.setText(txt)
 
     def on_log_line(self, s):
-        self.log_box.insertPlainText(s)
-        sb = self.log_box.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        cur = self.log_box.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        cur.insertText(s)
+        self.log_box.setTextCursor(cur)
+        self.log_box.ensureCursorVisible()
 
     # ---------------------------------------------------------------- Full UI Sync
     def _refresh_slider_labels(self):
@@ -1632,21 +1705,18 @@ class NitroWindow(QMainWindow):
 
             self.conn_dot.setStyleSheet(f"color: {'#22c55e' if c.h else '#ff2a6d'}; font-size: 10px;")
 
-            # Global Profiles & RGB Preset Pills
             self._rebuild_pills(self.prof_layout, self.prof_btns, st["profile_order"],
                                 st.get("active_profile"), c.apply_global_profile)
             self._rebuild_pills(self.rgb_preset_layout, self.rgb_preset_btns, st["rgb_preset_order"],
                                 st.get("active_rgb_preset"), c.apply_rgb_preset)
 
-            # Power & Fan
             mode_acc = {"quiet": "green", "ent": "cyan", "perf": "amber", "turbo": "nitro"}
             for k, b in self.mode_btns.items():
                 w.set_accent(b, mode_acc[k] if ls.get("mode") == k else "")
             for k, b in self.fan_btns.items():
                 w.set_accent(b, "cyan" if ls.get("fan") == k else "")
 
-            # Charge
-            ch = ls.get("charge", {"what": "limit", "start": 70, "stop": 80})
+            ch = c.charge_state
             is_lim = (ch.get("what") == "limit")
             if is_lim:
                 self.charge_badge.setText(f"LIMIT ON: {ch.get('start', 70)}% – {ch.get('stop', 80)}%")
@@ -1659,13 +1729,11 @@ class NitroWindow(QMainWindow):
             w.set_accent(self.btn_ch_lim, "green" if is_lim else "")
             w.set_accent(self.btn_ch_full, "amber" if not is_lim else "")
 
-            # MUX & Refresh
             w.set_accent(self.btn_mux_disc, "nitro" if c.gpu_mux == "discrete" else "")
             w.set_accent(self.btn_mux_hyb, "cyan" if c.gpu_mux == "mshybrid" else "")
             for hz, b in self.hz_btns.items():
                 w.set_accent(b, "cyan" if hz == c.cur_hz else "")
 
-            # Hardware Switches
             kl = c.kbd_locks
             self.btn_win_lock.setText(f"Win-Key Lock: {'ON' if kl['win_lock'] else 'OFF'}")
             w.set_accent(self.btn_win_lock, "amber" if kl["win_lock"] else "")
@@ -1676,7 +1744,6 @@ class NitroWindow(QMainWindow):
             self.btn_camera.setText(f"Camera: {'ON' if c.camera_on else 'OFF'}")
             w.set_accent(self.btn_camera, "green" if c.camera_on else "")
 
-            # App Settings
             self.sw_autostart.setChecked(bool(c.autostart_on))
             self.sw_block_cc.setChecked(bool(cfg.get("block_cc", True)))
             self.sw_wake.setChecked(bool(cfg.get("reapply_on_wake", False)))
@@ -1688,10 +1755,9 @@ class NitroWindow(QMainWindow):
             if idx_ac >= 0: self.cb_ac_mode.setCurrentIndex(idx_ac)
             idx_bat = self.cb_bat_mode.findData(cfg.get("battery_mode", "quiet"))
             if idx_bat >= 0: self.cb_bat_mode.setCurrentIndex(idx_bat)
-            idx_dim = self.cb_idle_dim.findData(int(cfg.get("idle_dim_mins", 0)))
+            idx_dim = self.cb_idle_dim.findData(int(cfg.get("idle_dim_secs", 0)))
             if idx_dim >= 0: self.cb_idle_dim.setCurrentIndex(idx_dim)
 
-            # Lighting Studio
             led_on = bool(led.get("on", True))
             self.btn_led_power.setText("LEDs: ON" if led_on else "LEDs: OFF")
             w.set_accent(self.btn_led_power, "green" if led_on else "dangerOff")
