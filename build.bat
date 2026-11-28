@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==== NitroZone v2.0.2 (PySide6): build ====
+echo ==== NitroZone v2.0.3 (PySide6): build ====
 echo Installing/verifying dependencies...
 python -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 (

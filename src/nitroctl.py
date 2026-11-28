@@ -1,6 +1,6 @@
 r"""
 nitroctl.py - Verified hardware driver wrapper, built-in laptop keyboard idle monitor,
-and state/profile/RGB-preset store for NitroZone v2.0.2.
+and state/profile/RGB-preset store for NitroZone v2.0.3.
 """
 import ctypes
 from ctypes import wintypes
@@ -28,6 +28,9 @@ MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x0
 ID_TO_MODE = {4: "quiet", 3: "ent", 2: "perf"}
 TURBO_BYTE = 0x42
 ALL_MODES = ["quiet", "ent", "perf", "turbo"]
+VALID_FANS = ("auto", "max", "noiseless", "custom")
+VALID_FX = ("off", "music_eq", "music_wave", "ambient", "temps", "smooth_wave", "cyberpunk")
+FX_ALIASES = {"music_bars": "music_eq", "music_pulse": "music_wave"}
 
 EFFECTS = {
     "static": 0xFF, "breathing": 0x05, "cycle": 0x07, "wave": 0x04,
@@ -472,7 +475,6 @@ def status(h):
     gpu_raw = int(b[21])
     gpu_temp = None if (not gpu_awake and gpu_raw == 0x14) else gpu_raw
 
-    # ReadAppSettings(1,1) is authoritative for Power Mode (b[26]==0x04 is the Custom fan flag, not Performance)
     hw_id = h.read_appset(1, 1, 1)[0]
     hw_mode = ID_TO_MODE.get(hw_id)
     if not hw_mode:
@@ -680,7 +682,7 @@ class LaptopKeyboardMonitor:
 
     def _is_laptop_kbd(self, u32, hdev):
         if not hdev:
-            return False  # Ignore synthetic/software-injected input
+            return False
         key = int(hdev)
         cached = self._dev_cache.get(key)
         if cached is not None:
@@ -705,7 +707,7 @@ class LaptopKeyboardMonitor:
             return
         acpi_found = False
         for i in range(got):
-            if arr[i].dwType == 1:  # RIM_TYPEKEYBOARD
+            if arr[i].dwType == 1:
                 nm = self._dev_name(u32, arr[i].hDevice)
                 if self._is_acpi_path(nm):
                     acpi_found = True
@@ -792,7 +794,7 @@ class LaptopKeyboardMonitor:
                 return
             self._hwnd = hwnd
 
-            rid = _RAWINPUTDEVICE(0x01, 0x06, 0x00000100, hwnd)  # HID Keyboard + RIDEV_INPUTSINK
+            rid = _RAWINPUTDEVICE(0x01, 0x06, 0x00000100, hwnd)
             u32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(_RAWINPUTDEVICE))
 
             msg_buf = wintypes.MSG()
@@ -826,7 +828,6 @@ def default_led(on=True, zones=None, logo="00d4ff", effect="static", fx_mode="of
 
 
 def default_snapshot(mode="ent", fan="auto", led=None):
-    # Charge limit is intentionally excluded from snapshots & profiles (BIOS retains it independently)
     return {
         "mode": mode,
         "fan": fan,
@@ -868,7 +869,76 @@ def default_state():
             "idle_dim_secs": 0,
             "boot_led": True,
             "toast_osd": True,
+            "charge_start": 70,
+            "charge_stop": 80,
         },
+    }
+
+
+def _clean_hex(val, fallback):
+    if isinstance(val, str):
+        s = val.strip().lstrip("#").lower()
+        if len(s) == 6 and all(c in "0123456789abcdef" for c in s):
+            return s
+    return fallback
+
+
+def _clamp_int(val, lo, hi, fallback):
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _clamp_float(val, lo, hi, fallback):
+    try:
+        v = float(val)
+        if v != v:  # NaN
+            return fallback
+        return round(max(lo, min(hi, v)), 2)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _sanitize_led(led, fallback=None):
+    fb = fallback or default_led()
+    if not isinstance(led, dict):
+        return json.loads(json.dumps(fb))
+    zones_in = led.get("zones")
+    fb_zones = fb["zones"]
+    if isinstance(zones_in, list):
+        zones = [_clean_hex(zones_in[i] if i < len(zones_in) else None, fb_zones[i]) for i in range(4)]
+    else:
+        zones = list(fb_zones)
+    eff = led.get("effect")
+    eff = eff if eff in EFFECTS else fb["effect"]
+    fx_raw = FX_ALIASES.get(led.get("fx_mode"), led.get("fx_mode"))
+    fx_m = fx_raw if fx_raw in VALID_FX else fb["fx_mode"]
+    return {
+        "on": bool(led.get("on", fb["on"])),
+        "effect": eff,
+        "fx_mode": fx_m,
+        "speed": _clamp_int(led.get("speed"), 1, 4, fb["speed"]),
+        "brightness": _clamp_int(led.get("brightness"), 0, 4, fb["brightness"]),
+        "zones": zones,
+        "logo": _clean_hex(led.get("logo"), fb["logo"]),
+        "white_balance": bool(led.get("white_balance", fb["white_balance"])),
+        "sens": _clamp_float(led.get("sens"), 0.5, 3.5, fb["sens"]),
+        "fx_fps": _clamp_int(led.get("fx_fps"), 4, 15, fb["fx_fps"]),
+        "smooth_fade": bool(led.get("smooth_fade", fb["smooth_fade"])),
+    }
+
+
+def _sanitize_snapshot(snap, fallback=None):
+    fb = fallback or default_snapshot()
+    if not isinstance(snap, dict):
+        return json.loads(json.dumps(fb))
+    mode = snap.get("mode") if snap.get("mode") in ALL_MODES else fb["mode"]
+    fan = snap.get("fan") if snap.get("fan") in VALID_FANS else fb["fan"]
+    return {
+        "mode": mode,
+        "fan": fan,
+        "led": _sanitize_led(snap.get("led"), fb["led"]),
     }
 
 
@@ -879,29 +949,67 @@ def load_state(path=None):
         try:
             with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
-            for k in ("active_profile", "profile_order", "profiles", "last_state",
-                      "active_rgb_preset", "rgb_preset_order", "rgb_presets"):
-                if k in saved and saved[k] is not None:
-                    st[k] = saved[k]
+            if not isinstance(saved, dict):
+                return st
+
+            # Sanitize settings
             if isinstance(saved.get("settings"), dict):
-                st["settings"].update(saved["settings"])
-                # Migrate legacy idle_dim_mins -> idle_dim_secs
-                if "idle_dim_secs" not in saved["settings"] and "idle_dim_mins" in saved["settings"]:
-                    st["settings"]["idle_dim_secs"] = int(saved["settings"]["idle_dim_mins"]) * 60
-                st["settings"].pop("idle_dim_mins", None)
-            # Strip legacy charge field from last_state & profiles so BIOS charge limit is never touched automatically
-            st["last_state"].pop("charge", None)
-            st["last_state"].setdefault("led", {}).setdefault("fx_fps", 10)
-            st["last_state"]["led"].setdefault("smooth_fade", True)
-            for p in st["profiles"].values():
-                p.pop("charge", None)
-                p.setdefault("led", {}).setdefault("fx_fps", 10)
-                p["led"].setdefault("smooth_fade", True)
-            if not st.get("rgb_preset_order") or not st.get("rgb_presets"):
-                order, presets = default_rgb_presets()
-                st["rgb_preset_order"] = order
-                st["rgb_presets"] = presets
-                st["active_rgb_preset"] = order[0]
+                s_in = saved["settings"]
+                cfg = st["settings"]
+                for bk in ("block_cc", "reapply_on_wake", "auto_power", "boot_led", "toast_osd"):
+                    if bk in s_in:
+                        cfg[bk] = bool(s_in[bk])
+                if s_in.get("ac_mode") in ALL_MODES:
+                    cfg["ac_mode"] = s_in["ac_mode"]
+                if s_in.get("battery_mode") in ALL_MODES:
+                    cfg["battery_mode"] = s_in["battery_mode"]
+                if "idle_dim_secs" in s_in:
+                    cfg["idle_dim_secs"] = _clamp_int(s_in["idle_dim_secs"], 0, 3600, 0)
+                elif "idle_dim_mins" in s_in:
+                    cfg["idle_dim_secs"] = _clamp_int(s_in["idle_dim_mins"], 0, 60, 0) * 60
+                ch_st = _clamp_int(s_in.get("charge_start"), 40, 95, 70)
+                ch_sp = _clamp_int(s_in.get("charge_stop"), 50, 100, 80)
+                if ch_st >= ch_sp:
+                    ch_st, ch_sp = 70, 80
+                cfg["charge_start"], cfg["charge_stop"] = ch_st, ch_sp
+
+            # Sanitize last_state
+            st["last_state"] = _sanitize_snapshot(saved.get("last_state"), st["last_state"])
+
+            # Sanitize global profiles
+            if isinstance(saved.get("profiles"), dict) and saved["profiles"]:
+                clean_profs = {}
+                for k, v in saved["profiles"].items():
+                    if isinstance(k, str) and k.strip():
+                        clean_profs[k.strip()[:16]] = _sanitize_snapshot(v)
+                if clean_profs:
+                    raw_order = saved.get("profile_order") if isinstance(saved.get("profile_order"), list) else []
+                    order = [k for k in raw_order if k in clean_profs]
+                    for k in clean_profs:
+                        if k not in order:
+                            order.append(k)
+                    st["profiles"] = clean_profs
+                    st["profile_order"] = order
+            ap = saved.get("active_profile")
+            st["active_profile"] = ap if ap in st["profiles"] else st["profile_order"][0]
+
+            # Sanitize RGB presets
+            if isinstance(saved.get("rgb_presets"), dict) and saved["rgb_presets"]:
+                clean_rgb = {}
+                for k, v in saved["rgb_presets"].items():
+                    if isinstance(k, str) and k.strip():
+                        clean_rgb[k.strip()[:16]] = _sanitize_led(v)
+                if clean_rgb:
+                    raw_ro = saved.get("rgb_preset_order") if isinstance(saved.get("rgb_preset_order"), list) else []
+                    ro = [k for k in raw_ro if k in clean_rgb]
+                    for k in clean_rgb:
+                        if k not in ro:
+                            ro.append(k)
+                    st["rgb_presets"] = clean_rgb
+                    st["rgb_preset_order"] = ro
+            ar = saved.get("active_rgb_preset")
+            st["active_rgb_preset"] = ar if ar in st["rgb_presets"] else st["rgb_preset_order"][0]
+
             return st
         except Exception as e:
             print("load_state error, using defaults:", e)

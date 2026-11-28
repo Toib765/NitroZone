@@ -1,5 +1,5 @@
 r"""
-nitro_tray.py - NitroZone v2.0.2 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
+nitro_tray.py - NitroZone v2.0.3 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
 """
 import ctypes
 import faulthandler
@@ -38,9 +38,10 @@ import nitroctl as n
 import nitro_toast
 import nitro_widgets as w
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 DLL_PATH = n.find_dll()
 DATA_DIR = n.DATA_DIR
+ERROR_LOG_MAX_BYTES = 512 * 1024
 _IS_WIN = (os.name == "nt")
 
 CC_PROCS = ["cc40.exe"]
@@ -147,6 +148,14 @@ def on_ac():
     return {0: False, 1: True}.get(s.ACLineStatus)
 
 
+def _rotate_error_log(log_path):
+    try:
+        if os.path.exists(log_path) and os.path.getsize(log_path) >= ERROR_LOG_MAX_BYTES:
+            os.replace(log_path, log_path + ".old")
+    except OSError:
+        pass
+
+
 class SignalBridge(QObject):
     state_changed = Signal()
     telemetry_ready = Signal(dict, list)
@@ -228,6 +237,7 @@ class NitroCore:
         self._save_pending = False
         self._save_lock = threading.Lock()
         self._profile_gen = 0
+        self._profile_lock = threading.Lock()
         self._idle_dimmed = False
         self._idle_lock = threading.Lock()
 
@@ -247,6 +257,14 @@ class NitroCore:
     def _led(self):
         return self.store["last_state"]["led"]
 
+    def preferred_charge_window(self):
+        cfg = self.store["settings"]
+        st = int(cfg.get("charge_start", 70))
+        sp = int(cfg.get("charge_stop", 80))
+        if not (40 <= st <= 95 and st < sp <= 100):
+            return 70, 80
+        return st, sp
+
     def _current_led_state(self):
         led = self._led()
         return {
@@ -255,6 +273,20 @@ class NitroCore:
             "level": int(led.get("brightness", 4)) if led.get("on", True) else 0,
         }
 
+    def _apply_charge_reading(self, ch):
+        if ch is None:
+            return
+        pref_st, pref_sp = self.preferred_charge_window()
+        if ch["on"]:
+            st, sp = ch["start"], ch["stop"]
+            self.charge_state = {"what": "limit", "start": st, "stop": sp}
+            if 40 <= st <= 95 and st < sp <= 100 and (st != pref_st or sp != pref_sp):
+                self.store["settings"]["charge_start"] = st
+                self.store["settings"]["charge_stop"] = sp
+                self.schedule_save()
+        else:
+            self.charge_state = {"what": "full", "start": pref_st, "stop": pref_sp}
+
     def _sync_hw_toggles(self):
         if not self.h:
             return
@@ -262,12 +294,7 @@ class NitroCore:
             self.kbd_locks = n.get_kbd_locks(self.h)
             self.camera_on = n.get_camera(self.h)
             self.quiet_hz = n.get_quiet_refresh_saver(self.h)
-            ch = n.charge_get(self.h)
-            if ch is not None:
-                if ch["on"]:
-                    self.charge_state = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
-                else:
-                    self.charge_state = {"what": "full", "start": ch["start"] or 70, "stop": ch["stop"] or 80}
+            self._apply_charge_reading(n.charge_get(self.h))
         except Exception as e:
             print("HW toggle sync note:", e)
 
@@ -348,11 +375,13 @@ class NitroCore:
         self.bridge.state_changed.emit()
         return True, ""
 
-    def set_charge(self, what, start=70, stop=80, notify=True):
+    def set_charge(self, what, start=None, stop=None, notify=True):
         """Manual-only BIOS charge limit write (never invoked by boot, wake, or profiles)."""
         if not self.h:
             return False, "BIOS driver not connected."
         if what == "limit":
+            if start is None or stop is None:
+                start, stop = self.preferred_charge_window()
             start, stop = int(start), int(stop)
             if start >= stop:
                 return False, "Start % must be lower than Stop %."
@@ -362,6 +391,9 @@ class NitroCore:
                 self.bridge.state_changed.emit()
                 return False, "BIOS rejected the charge limit command."
             self.charge_state = {"what": "limit", "start": start, "stop": stop}
+            self.store["settings"]["charge_start"] = start
+            self.store["settings"]["charge_stop"] = stop
+            self.schedule_save()
             if notify:
                 self.toast.show("Battery Limit ON", f"Charges {start}% – {stop}%", "#22c55e")
         else:
@@ -370,9 +402,8 @@ class NitroCore:
                     self.toast.show("Full Charge Failed", "BIOS write failed", "#ff2a6d")
                 self.bridge.state_changed.emit()
                 return False, "BIOS rejected the full charge command."
-            prev_st = (self.charge_state or {}).get("start", 70)
-            prev_sp = (self.charge_state or {}).get("stop", 80)
-            self.charge_state = {"what": "full", "start": prev_st, "stop": prev_sp}
+            pref_st, pref_sp = self.preferred_charge_window()
+            self.charge_state = {"what": "full", "start": pref_st, "stop": pref_sp}
             if notify:
                 self.toast.show("Battery Full Charge", "Charging up to 100%", "#f59e0b")
         self.bridge.state_changed.emit()
@@ -381,12 +412,7 @@ class NitroCore:
     def read_charge_hw(self):
         if not self.h:
             return
-        ch = n.charge_get(self.h)
-        if ch is not None:
-            if ch["on"]:
-                self.charge_state = {"what": "limit", "start": ch["start"], "stop": ch["stop"]}
-            else:
-                self.charge_state = {"what": "full", "start": ch["start"] or 70, "stop": ch["stop"] or 80}
+        self._apply_charge_reading(n.charge_get(self.h))
         self.bridge.state_changed.emit()
 
     def switch_gpu_mux(self, target):
@@ -682,7 +708,7 @@ class NitroCore:
         if key in ("brightness", "white_balance", "smooth_fade"):
             self.bridge.state_changed.emit()
 
-    # ---------------------------------------------------------------- Global Profiles (Non-Blocking) & RGB Presets
+    # ---------------------------------------------------------------- Global Profiles (Serialized) & RGB Presets
     def apply_global_profile(self, name):
         prof = self.store["profiles"].get(name)
         if not prof:
@@ -693,33 +719,36 @@ class NitroCore:
         snap.pop("charge", None)
 
         def _apply_worker():
-            if not self.h:
-                self.toast.show(f"Profile Failed: {name}", "BIOS driver not connected", "#ff2a6d")
+            with self._profile_lock:
+                if gen != self._profile_gen:
+                    return
+                if not self.h:
+                    self.toast.show(f"Profile Failed: {name}", "BIOS driver not connected", "#ff2a6d")
+                    self.bridge.state_changed.emit()
+                    return
+                self._reset_idle_for_manual_led()
+                self._stop_fx_only()
+                ok = n.apply_snapshot(self.h, snap, wait=False)
+                if gen != self._profile_gen:
+                    return
+                if not ok:
+                    self.toast.show(f"Profile Failed: {name}", "BIOS driver did not respond", "#ff2a6d")
+                    self.bridge.state_changed.emit()
+                    return
+                self.store["active_profile"] = name
+                self.store["last_state"] = snap
+                self._last_led_sent = self._current_led_state()
+                led = self._led()
+                fx_m = led.get("fx_mode", "off")
+                if led.get("on", True) and fx_m != "off":
+                    self.set_live_fx(fx_m, notify=False)
+                else:
+                    lvl = int(led.get("brightness", 4)) if led.get("on", True) else 0
+                    self.fx_status = "LEDs Off" if lvl == 0 else f"Hardware: {led.get('effect', 'static').title()}"
+                _, acc, _, _ = w.MODE_META.get(snap.get("mode", "ent"), w.MODE_META["ent"])
+                self.toast.show(f"Profile: {name}", f"{snap.get('mode','ent').title()} • Fan {snap.get('fan','auto').title()}", acc)
+                self.schedule_save()
                 self.bridge.state_changed.emit()
-                return
-            self._reset_idle_for_manual_led()
-            self._stop_fx_only()
-            ok = n.apply_snapshot(self.h, snap, wait=False)
-            if gen != self._profile_gen:
-                return
-            if not ok:
-                self.toast.show(f"Profile Failed: {name}", "BIOS driver did not respond", "#ff2a6d")
-                self.bridge.state_changed.emit()
-                return
-            self.store["active_profile"] = name
-            self.store["last_state"] = snap
-            self._last_led_sent = self._current_led_state()
-            led = self._led()
-            fx_m = led.get("fx_mode", "off")
-            if led.get("on", True) and fx_m != "off":
-                self.set_live_fx(fx_m, notify=False)
-            else:
-                lvl = int(led.get("brightness", 4)) if led.get("on", True) else 0
-                self.fx_status = "LEDs Off" if lvl == 0 else f"Hardware: {led.get('effect', 'static').title()}"
-            _, acc, _, _ = w.MODE_META.get(snap.get("mode", "ent"), w.MODE_META["ent"])
-            self.toast.show(f"Profile: {name}", f"{snap.get('mode','ent').title()} • Fan {snap.get('fan','auto').title()}", acc)
-            self.schedule_save()
-            self.bridge.state_changed.emit()
 
         threading.Thread(target=_apply_worker, daemon=True).start()
 
@@ -854,7 +883,6 @@ class NitroCore:
             if show_requested():
                 self.bridge.show_window.emit()
 
-            # 1-second check: Built-in laptop keyboard idle auto-dim
             if (now_mono - last_1s) >= 1.0:
                 last_1s = now_mono
                 dim_secs = int(self.store["settings"].get("idle_dim_secs", 0))
@@ -876,7 +904,6 @@ class NitroCore:
                                     )
                                     self._last_led_sent["level"] = 0
 
-            # 2-second check: Live telemetry ONLY while window is visible
             if self.window_visible and self.h and (now_mono - last_tele) >= 2.0:
                 last_tele = now_mono
                 try:
@@ -1102,7 +1129,7 @@ class NitroWindow(QMainWindow):
         nav = QHBoxLayout()
         nav.setContentsMargins(16, 10, 16, 4)
         nav.setSpacing(8)
-        self.btn_tab_perf = QPushButton("⚡  Performance & System")
+        self.btn_tab_perf = QPushButton("⚡  Performance && System")
         self.btn_tab_perf.setObjectName("tabBtn")
         self.btn_tab_perf.clicked.connect(lambda: self.switch_tab(0))
         self.btn_tab_led = QPushButton("✦  Lighting Studio")
@@ -1568,9 +1595,10 @@ class NitroWindow(QMainWindow):
         m.addSeparator()
         cg = QActionGroup(m)
         ch_w = (c.charge_state or {}).get("what")
-        a_lim = QAction("Charge Limit (70-80%)", m, checkable=True)
+        ch_st, ch_sp = c.preferred_charge_window()
+        a_lim = QAction(f"Charge Limit ({ch_st}-{ch_sp}%)", m, checkable=True)
         a_lim.setChecked(ch_w == "limit")
-        a_lim.triggered.connect(lambda: c.set_charge("limit", 70, 80))
+        a_lim.triggered.connect(lambda _=False, st=ch_st, sp=ch_sp: c.set_charge("limit", st, sp))
         a_full = QAction("Full Charge (100%)", m, checkable=True)
         a_full.setChecked(ch_w == "full")
         a_full.triggered.connect(lambda: c.set_charge("full"))
@@ -1797,21 +1825,26 @@ class NitroWindow(QMainWindow):
                 w.set_accent(b, "cyan" if ls.get("fan") == k else "")
 
             ch = c.charge_state
+            pref_st, pref_sp = c.preferred_charge_window()
             if ch is None:
                 self.charge_badge.setText("BIOS NOT READY")
                 self.charge_badge.setStyleSheet("color: #94a3b8;")
+                self.cb_ch_start.setCurrentText(str(pref_st))
+                self.cb_ch_stop.setCurrentText(str(pref_sp))
                 w.set_accent(self.btn_ch_lim, "")
                 w.set_accent(self.btn_ch_full, "")
             else:
                 is_lim = (ch.get("what") == "limit")
                 if is_lim:
-                    self.charge_badge.setText(f"LIMIT ON: {ch.get('start', 70)}% – {ch.get('stop', 80)}%")
+                    self.charge_badge.setText(f"LIMIT ON: {ch.get('start', pref_st)}% – {ch.get('stop', pref_sp)}%")
                     self.charge_badge.setStyleSheet("color: #22c55e;")
-                    self.cb_ch_start.setCurrentText(str(ch.get("start", 70)))
-                    self.cb_ch_stop.setCurrentText(str(ch.get("stop", 80)))
+                    self.cb_ch_start.setCurrentText(str(ch.get("start", pref_st)))
+                    self.cb_ch_stop.setCurrentText(str(ch.get("stop", pref_sp)))
                 else:
                     self.charge_badge.setText("FULL CHARGE (100%)")
                     self.charge_badge.setStyleSheet("color: #f59e0b;")
+                    self.cb_ch_start.setCurrentText(str(pref_st))
+                    self.cb_ch_stop.setCurrentText(str(pref_sp))
                 w.set_accent(self.btn_ch_lim, "green" if is_lim else "")
                 w.set_accent(self.btn_ch_full, "amber" if not is_lim else "")
 
@@ -1897,9 +1930,11 @@ def _run():
 
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
+    err_path = os.path.join(DATA_DIR, "error.log")
     if getattr(sys, "frozen", False):
         try:
-            err_fp = open(os.path.join(DATA_DIR, "error.log"), "a", encoding="utf-8")
+            _rotate_error_log(err_path)
+            err_fp = open(err_path, "a", encoding="utf-8")
             sys.stderr = err_fp
             faulthandler.enable(file=err_fp, all_threads=True)
         except Exception:
@@ -1907,7 +1942,8 @@ def main():
     try:
         _run()
     except Exception:
-        with open(os.path.join(DATA_DIR, "error.log"), "a", encoding="utf-8") as f:
+        _rotate_error_log(err_path)
+        with open(err_path, "a", encoding="utf-8") as f:
             f.write("\n--- " + time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc())
         raise
 
