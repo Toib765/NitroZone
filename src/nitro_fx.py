@@ -43,6 +43,7 @@ class FxController:
         self.idle_dimmed = False
 
         self._last_fn_poll = 0.0
+        self._send_lock = threading.Lock()  # serialises frame sends against mode changes
         self._anim_evt = threading.Event()
         self._audio_evt = threading.Event()
         threading.Thread(target=self._anim_loop, daemon=True).start()
@@ -57,9 +58,10 @@ class FxController:
 
     def set_mode(self, mode):
         mode = MODE_ALIASES.get(mode, mode)
-        self.mode = mode
-        self.paused_by_fn = False
-        self.h.reset_fx_cache()
+        with self._send_lock:  # waits for a frame already being sent; later in-flight frames are dropped by _apply()
+            self.mode = mode
+            self.paused_by_fn = False
+            self.h.reset_fx_cache()
         if mode in AUDIO_MODES:
             self._anim_evt.clear()
             self._audio_evt.set()
@@ -110,16 +112,23 @@ class FxController:
                 pass
         return not self.paused_by_fn
 
-    def _apply(self, z1, z2, z3, z4, logo):
-        if not self._check_fn_sync():
-            return
-        min_gap = max(0.05, self._frame_interval() * 0.85)
-        sent = self.h.send_zones_fast(
-            z1, z2, z3, z4, logo,
-            brightness_idx=self.brightness,
-            white_balance=self.white_balance,
-            min_gap=min_gap,
-        )
+    def _apply(self, z1, z2, z3, z4, logo, expect_mode=None):
+        # A frame computed just before the mode changed (a blocked audio read, a screen grab) must never be
+        # sent afterwards: it would overwrite the hardware effect / new FX the user just picked.
+        with self._send_lock:
+            if not self.running or self.mode == "off":
+                return
+            if expect_mode is not None and self.mode != expect_mode:
+                return
+            if not self._check_fn_sync():
+                return
+            min_gap = max(0.05, self._frame_interval() * 0.85)
+            sent = self.h.send_zones_fast(
+                z1, z2, z3, z4, logo,
+                brightness_idx=self.brightness,
+                white_balance=self.white_balance,
+                min_gap=min_gap,
+            )
         if sent and self.on_preview:
             self.on_preview(z1, z2, z3, z4, logo)
 
@@ -158,6 +167,9 @@ class FxController:
                     next_send = 0.0
 
                     while self.running and self.mode in AUDIO_MODES:
+                        m0 = self.mode
+                        if m0 not in AUDIO_MODES:  # mode changed between the loop check and this read
+                            break
                         raw = stream.read(chunk, exception_on_overflow=False)
                         now = time.monotonic()
                         if now < next_send:
@@ -193,7 +205,7 @@ class FxController:
                         bass_hit = max(b1, b2)
                         peak = max(b1, b2, b3, b4)
 
-                        if self.mode == "music_eq":
+                        if m0 == "music_eq":
                             hue_shift = (hue_shift + 0.015 + bass_hit * 0.05) % 1.0
                             z1 = hsv_to_rgb(0.00, 1.0, b1)
                             z2 = hsv_to_rgb(0.11, 1.0, b2)
@@ -209,7 +221,7 @@ class FxController:
                             z4 = hsv_to_rgb(hue_shift + 0.36, 1.0, max(base_v, b4))
                             logo = hsv_to_rgb(hue_shift + 0.48, 1.0, bass_hit)
 
-                        self._apply(z1, z2, z3, z4, logo)
+                        self._apply(z1, z2, z3, z4, logo, expect_mode=m0)
 
                     stream.stop_stream()
                     stream.close()
@@ -244,7 +256,7 @@ class FxController:
                     z3 = tuple(arr[:, 8:12].mean(axis=(0, 1)).astype(int))
                     z4 = tuple(arr[:, 12:16].mean(axis=(0, 1)).astype(int))
                     logo = tuple(arr.mean(axis=(0, 1)).astype(int))
-                    self._apply(z1, z2, z3, z4, logo)
+                    self._apply(z1, z2, z3, z4, logo, expect_mode=m)
                 except Exception:
                     pass
                 time.sleep(max(0.03, interval - (time.monotonic() - now)))
@@ -258,7 +270,7 @@ class FxController:
                     m_rgb = temp_to_rgb(max(cpu_t, gpu_t) if gpu_t is not None else cpu_t)
                     gtxt = f"{gpu_t}°C" if gpu_t is not None else "Sleep"
                     self._emit_status(f"Temp RGB • CPU {cpu_t}°C • GPU {gtxt}")
-                    self._apply(c_rgb, c_rgb, g_rgb, g_rgb, m_rgb)
+                    self._apply(c_rgb, c_rgb, g_rgb, g_rgb, m_rgb, expect_mode=m)
                 except Exception:
                     pass
                 time.sleep(1.0)
@@ -270,7 +282,7 @@ class FxController:
                 z3 = hsv_to_rgb(t + 0.24, 1.0, 1.0)
                 z4 = hsv_to_rgb(t + 0.36, 1.0, 1.0)
                 logo = hsv_to_rgb(t + 0.48, 1.0, 1.0)
-                self._apply(z1, z2, z3, z4, logo)
+                self._apply(z1, z2, z3, z4, logo, expect_mode=m)
                 time.sleep(max(0.01, interval - (time.monotonic() - now)))
 
             elif m == "cyberpunk":
@@ -283,5 +295,5 @@ class FxController:
                 z3 = mix(c1, c2, (math.sin(t + 2.0) + 1) / 2)
                 z4 = mix(c1, c2, (math.sin(t + 3.0) + 1) / 2)
                 logo = mix(c1, c2, p)
-                self._apply(z1, z2, z3, z4, logo)
+                self._apply(z1, z2, z3, z4, logo, expect_mode=m)
                 time.sleep(max(0.01, interval - (time.monotonic() - now)))

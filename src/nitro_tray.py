@@ -727,11 +727,18 @@ class NitroCore:
                     self.bridge.state_changed.emit()
                     return
                 self._reset_idle_for_manual_led()
+                prev_fx = self._led().get("fx_mode", "off")
+                prev_on = self._led().get("on", True)
                 self._stop_fx_only()
                 ok = n.apply_snapshot(self.h, snap, wait=False)
                 if gen != self._profile_gen:
                     return
                 if not ok:
+                    if prev_fx != "off":  # failed apply: put the Live FX that was running back instead of leaving it stopped
+                        if prev_on:
+                            self.set_live_fx(prev_fx, notify=False)
+                        else:  # LEDs were switched off: keep them off, just remember the FX mode
+                            self._led()["fx_mode"] = prev_fx
                     self.toast.show(f"Profile Failed: {name}", "BIOS driver did not respond", "#ff2a6d")
                     self.bridge.state_changed.emit()
                     return
