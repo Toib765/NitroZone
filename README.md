@@ -2,69 +2,90 @@
 
 <div align="center">
 
-**A lightweight, native control center for Acer Nitro laptops**
+**A lightweight, native control center for Acer Nitro laptop**
 
 PySide6/Qt · System Tray · BIOS/EC Controls · Live Telemetry · RGB Lighting
 
 </div>
 
-NitroZone replaces the Acer Nitro Control Center with a small, native Windows application. It provides power profiles, fan controls, hardware telemetry, battery charge limits, RGB lighting, Live FX, and a few useful hardware switches through Acer/Insyde's verified DCHU interface.
+NitroZone is an independent companion app that offers a simpler interface for selected Acer Nitro controls. It uses the OEM Acer/Insyde DCHU interface already installed on your laptop; it does not install or replace Acer's drivers.
 
 > [!IMPORTANT]
-> NitroZone uses low-level BIOS/EC calls. It is currently verified primarily on **Acer Nitro AN516-74G1** with an i5-14450HX, RTX 5050, and 165 Hz display. Other Clevo/Insyde-based Nitro models may differ.
+> **Verified on one laptop only:** Acer Nitro **AN516-74G1**, with an **Intel Core i5-14450HX**, **NVIDIA GeForce RTX 5050**, and **165 Hz display**. This is the developer's laptop. Other models have not been verified, even if they use a similar Clevo/Insyde platform.
 
-## Highlights
+> [!CAUTION]
+> NitroZone sends low-level BIOS/embedded-controller (EC) commands. Unsupported commands or incompatible OEM DLLs may cause hardware controls to behave unexpectedly. Use only with a matching OEM installation, and keep Acer's original software and drivers installed. You are responsible for changes made with this app.
 
-| Area | Available controls |
+## What works on the verified laptop
+
+These are the app's current capabilities, verified on the single model listed above. Availability on other laptops is unknown.
+
+| Area | Current capability |
 | :--- | :--- |
-| Power | Quiet, Entertainment, Performance, and Turbo |
-| Cooling | Auto, Maximum, Noiseless, and custom mode fan curves |
-| Telemetry | CPU/GPU temperature, fan speed, fan duty, battery voltage, and current |
-| Battery | BIOS charge limits from 40% to 95% start, with 100% stop; or full charge |
-| Display | Refresh-rate switching and MSHybrid/discrete GPU MUX switching |
-| Keyboard | RGB zones, logo, effects, brightness, idle dimming, and keyboard lock switches |
-| Live FX | Music EQ, Music Wave, Ambilight, temperature RGB, smooth wave, and Cyberpunk |
-| Automation | Three global profiles, RGB presets, AC/battery switching, startup task, and tray mode |
+| Power | Quiet, Entertainment, Performance, and Turbo modes |
+| Cooling | Auto, Maximum, Noiseless, and built-in custom fan curves for supported modes |
+| Telemetry | CPU/GPU temperatures, fan speeds and duty, battery voltage/current, and dGPU sleep detection |
+| Battery | Manual BIOS charge threshold (40–95% start, up to 100% stop) or Full Charge |
+| Display and GPU | Windows-reported refresh-rate switching; MSHybrid/discrete GPU MUX switching with restart |
+| Keyboard | Four-zone and logo RGB, eight hardware effects, color studio, brightness, idle dimming, Fn/Win locks, and key swap |
+| Live FX | Music EQ/Wave, screen Ambilight, CPU/GPU temperature colors, Smooth Wave, and Cyberpunk |
+| Automation | Three global profiles, RGB presets, AC/battery power switching, tray operation, and optional logon startup |
+
+| Not available yet | Status |
+| :--- | :--- |
+| Interactive custom fan-curve editor | Planned; the app currently uses its built-in verified curves |
+| Per-game automatic profiles | Planned |
+| Linux support | Future work; currently Windows-only |
+| Bundled replacement for Acer's drivers or a standalone driver package | Not provided; NitroZone relies on the OEM installation |
 
 ## Requirements
 
 | Requirement | Details |
 | :--- | :--- |
 | OS | 64-bit Windows 10 or Windows 11 |
-| Python | 64-bit Python for running or rebuilding from source |
+| Python | 64-bit Python for building or running from source |
 | Privileges | Administrator access for the DLL bridge, installation, and scheduled startup |
 | OEM driver | A matching Acer/Insyde `InsydeDCHU.dll` is required |
-| Platform | Clevo/Insyde Nitro hardware; OEM command support varies by model |
+| Tested laptop | Acer Nitro AN516-74G1 (i5-14450HX, RTX 5050, 165 Hz display) |
 
-## OEM DLL
+## Before you install: keep Acer's drivers
 
-`InsydeDCHU.dll` is proprietary and is **not included** in this repository. Place a DLL that matches your laptop's OEM installation in `src\InsydeDCHU.dll`, or let the installer search for it in these locations:
+NitroZone does **not** replace Acer's Nitro Control Center drivers or install its own drivers. Leave the Acer Nitro Control Center and its driver components installed. NitroZone does not uninstall them.
+
+To avoid two control-center interfaces competing, NitroZone closes the Acer Control Center **UI process** (`CC40.exe`) while NitroZone is running (this behavior is enabled by default). This does not uninstall Acer software or stop/remove its driver components. Once NitroZone is closed, you can launch the Acer UI again.
+
+`InsydeDCHU.dll` is proprietary and is **not included** in this repository. NitroZone needs the matching DLL from your existing OEM installation. Common locations are:
 
 ```text
 C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll
 C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll
 ```
 
-The app also searches:
+The installer also checks those OEM locations automatically. If your DLL is somewhere else, copy the matching file to `src\InsydeDCHU.dll` before building. Do not use a DLL from a different laptop model.
 
-1. Its executable directory
-2. `C:\Program Files\NitroZone`
-3. The two Control Center locations above
+## First-time installation (Windows)
 
-Do not copy a DLL from a different laptop model unless you have verified that it is compatible.
+This repository currently provides build-and-install scripts rather than a ready-made installer download.
 
-## Quick Start
+1. **Check compatibility.** NitroZone has only been verified on the Acer Nitro AN516-74G1 listed above. If you have another model, do not assume that its BIOS/EC controls are compatible.
+2. **Keep the Acer software installed.** Do not uninstall Acer Nitro Control Center or its drivers. NitroZone uses the OEM DCHU DLL and driver components.
+3. **Get the project files.** Download or clone this repository, then extract it if needed. Open the project folder containing `build.bat` and `install.bat`.
+4. **Install 64-bit Python 3** if it is not already installed. Ensure the `python` command is available in Command Prompt or PowerShell.
+5. **Check for the OEM DLL.** Make sure `InsydeDCHU.dll` exists in one of the locations above. If it is installed in a different location, copy it to `src\InsydeDCHU.dll`.
+6. **Build the app.** Double-click `build.bat` or run it from the project folder. The script installs/verifies the Python packages and creates `dist\NitroZone\NitroZone.exe`.
+7. **Install NitroZone.** Double-click `install.bat` and approve the Windows administrator prompt. The installer copies NitroZone to `C:\Program Files\NitroZone`, creates a Start Menu shortcut, and registers a logon startup task.
+8. **Open NitroZone.** It starts in the system tray after installation. Select the NitroZone icon to open its control window.
 
-### Option A: Build and install
+On later sign-ins, the scheduled task starts NitroZone minimized to the tray. To build or install from a terminal, run:
 
-1. Copy the matching OEM DLL to `src\InsydeDCHU.dll`.
-2. Open Command Prompt or PowerShell in the repository folder.
-3. Run `build.bat`.
-4. Run `install.bat` and approve the elevation prompt.
+```powershell
+.\build.bat
+.\install.bat
+```
 
-The app is installed to `C:\Program Files\NitroZone` and registered with Windows Task Scheduler to start silently three seconds after logon.
+### Run from source instead
 
-### Option B: Run from source
+For development or a quick source run, install the requirements and launch the app from an elevated (Administrator) terminal in the repository folder:
 
 ```powershell
 py -3 -m pip install -r requirements.txt
@@ -171,8 +192,8 @@ Saved profiles remain in `%APPDATA%\nitro` unless you remove that folder manuall
 
 | Problem | What to check |
 | :--- | :--- |
-| `DLL not found` | Confirm `src\InsydeDCHU.dll` exists or copy the OEM DLL beside `NitroZone.exe` |
-| No controls or telemetry respond | Make sure Acer Nitro Control Center services are stopped or not conflicting; verify DLL/model compatibility |
+| `DLL not found` | Confirm the matching OEM DLL is in `src\InsydeDCHU.dll`, beside `NitroZone.exe`, or in one of the listed Acer locations |
+| No controls or telemetry respond | Confirm Acer's OEM software/drivers are still installed, the matching DLL is available, and the laptop is the verified model |
 | App does not survive reboot | Run `install.bat` again and confirm the `NitroZone` scheduled task exists |
 | GPU MUX switch does not apply | The MUX mode normally requires a restart; approve the Windows restart prompt |
 | Saved settings changed unexpectedly | Preserve `%APPDATA%\nitro\state.json`; it is independent of the installed program files |
@@ -197,8 +218,9 @@ For a non-destructive first check, open [the source entry point](src/nitro_tray.
 
 - NitroZone does not probe unknown DCHU command IDs.
 - It uses command sequences reverse-engineered and verified against this app's target hardware.
-- Hardware support is model-specific: commands that work on AN516-74G1 may not exist or may behave differently on another model.
+- The only verified laptop is the Acer Nitro AN516-74G1 with an i5-14450HX, RTX 5050, and 165 Hz display. Support for other models is untested.
+- NitroZone does not ship, replace, or uninstall Acer drivers. Keep the matching OEM software and driver components installed.
 - Restart the app after an OEM driver update or DLL replacement.
 - Back up custom BIOS settings before testing fan or MUX features.
 
-Use these controls at your own risk. Unsupported BIOS/EC writes can affect thermals, battery behavior, or system stability.
+Linux support and a possible standalone driver / OEM-software removal path are future investigations, not current features. Do not uninstall Acer's software or drivers based on this roadmap.
