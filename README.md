@@ -199,7 +199,7 @@ Saved profiles remain in `%APPDATA%\nitro` unless you remove that folder manuall
 | Saved settings changed unexpectedly | Preserve `%APPDATA%\nitro\state.json`; it is independent of the installed program files |
 | Multiple instances open | NitroZone blocks duplicate instances automatically |
 
-For a non-destructive first check, open [the source entry point](src/nitro_tray.py) and confirm which DLL is being loaded in `%APPDATA%\nitro\error.log`.
+For a non-destructive first check, open NitroZone, click **Show Activity Log** on the Performance & System page, and confirm that the `connected: ...` line shows the DLL path you expect. (`%APPDATA%\nitro\error.log` only records crashes.)
 
 ## Project layout
 

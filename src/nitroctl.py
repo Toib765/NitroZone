@@ -1,6 +1,6 @@
 r"""
 nitroctl.py - Verified hardware driver wrapper, built-in laptop keyboard idle monitor,
-and state/profile/RGB-preset store for NitroZone v2.0.3.
+and state/profile/RGB-preset store for NitroZone v2.0.4.
 """
 import ctypes
 from ctypes import wintypes

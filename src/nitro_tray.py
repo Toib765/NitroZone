@@ -1,5 +1,5 @@
 r"""
-nitro_tray.py - NitroZone v2.0.3 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
+nitro_tray.py - NitroZone v2.0.4 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
 """
 import ctypes
 import faulthandler
@@ -38,7 +38,7 @@ import nitroctl as n
 import nitro_toast
 import nitro_widgets as w
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 DLL_PATH = n.find_dll()
 DATA_DIR = n.DATA_DIR
 ERROR_LOG_MAX_BYTES = 512 * 1024
@@ -313,7 +313,20 @@ class NitroCore:
                 self._save_timer.cancel()
                 self._save_timer = None
             self._save_pending = False
-            snapshot = json.loads(json.dumps(self.store))
+        # Another thread may be mutating the store (RuntimeError: dict changed size during iteration): retry a few times.
+        snapshot = None
+        for _ in range(5):
+            try:
+                snapshot = json.loads(json.dumps(self.store))
+                break
+            except RuntimeError:
+                time.sleep(0.02)
+            except Exception as e:
+                print("save_state snapshot error:", e)
+                return
+        if snapshot is None:
+            print("save_state skipped: store busy (will save on next change)")
+            return
         try:
             n.save_state(snapshot)
         except Exception as e:
@@ -876,6 +889,38 @@ class NitroCore:
         threading.Thread(target=_cc_guard, daemon=True).start()
         threading.Thread(target=self._supervisor_loop, daemon=True).start()
 
+    def sync_led_from_hw(self):
+        """Pull LED on/off and brightness changed with the Fn keys into app state (hardware-effect mode only;
+        Live FX syncs itself). Returns True when something changed."""
+        if not self.h or self._idle_dimmed or self._led().get("fx_mode", "off") != "off":
+            return False
+        hw = n.get_led_hw_state(self.h)
+        led = self._led()
+        changed = False
+        if hw["on"] != led.get("on", True):
+            led["on"] = hw["on"]
+            changed = True
+        if hw["on"] and 1 <= hw["brightness"] <= 4 and hw["brightness"] != led.get("brightness", 4):
+            led["brightness"] = hw["brightness"]
+            changed = True
+        if changed:
+            self._last_led_sent = self._current_led_state()
+            self.schedule_save()  # keep Fn-key changes across a reboot (boot re-applies the saved state)
+        return changed
+
+    def _reapply_after_wake(self):
+        """Re-apply state after sleep. With Live FX running only power/fan are re-sent (the FX keeps painting the LEDs)."""
+        if not self.h:
+            return
+        snap = self._ls()
+        if self._led().get("fx_mode", "off") == "off":
+            print("Woke from sleep -> re-applying last state")
+            n.apply_snapshot(self.h, snap, wait=True)
+        else:
+            print("Woke from sleep -> re-applying power/fan (Live FX keeps running)")
+            n.apply_snapshot(self.h, {"mode": snap.get("mode"), "fan": snap.get("fan")}, wait=True)
+            self.h.reset_fx_cache()
+
     def _supervisor_loop(self):
         last_wall = time.time()
         last_tele = 0.0
@@ -930,14 +975,12 @@ class NitroCore:
                         cur_m = self._ls().get("mode", "ent")
                         if s["hw_mode"] and s["hw_mode"] != cur_m and not (cur_m == "turbo" and s["hw_mode"] == "perf"):
                             self._ls()["mode"] = s["hw_mode"]
+                            self.schedule_save()
                             lbl, acc, _, _ = w.MODE_META.get(s["hw_mode"], w.MODE_META["ent"])
                             self.toast.show(lbl, "Changed via Fn Hotkey", acc)
                             changed = True
-                        if self._led().get("fx_mode", "off") == "off" and not self._idle_dimmed:
-                            hw_led = n.get_led_hw_state(self.h)
-                            if hw_led["on"] != self._led().get("on", True):
-                                self._led()["on"] = hw_led["on"]
-                                changed = True
+                        if self.sync_led_from_hw():
+                            changed = True
                         if changed:
                             self.bridge.state_changed.emit()
                 except Exception:
@@ -960,9 +1003,8 @@ class NitroCore:
             if (now_mono - last_5s) >= 5.0:
                 last_5s = now_mono
                 now_wall = time.time()
-                if (now_wall - last_wall) > 30 and self.store["settings"].get("reapply_on_wake", False) and self.h and self._led().get("fx_mode", "off") == "off":
-                    print("Woke from sleep -> re-applying last state")
-                    n.apply_snapshot(self.h, self._ls(), wait=True)
+                if (now_wall - last_wall) > 30 and self.store["settings"].get("reapply_on_wake", False) and self.h:
+                    self._reapply_after_wake()
                 last_wall = now_wall
 
                 if not self.window_visible and self.h:
@@ -972,8 +1014,11 @@ class NitroCore:
                         cur_m = self._ls().get("mode", "ent")
                         if hw_mode and hw_mode != cur_m and not (cur_m == "turbo" and hw_mode == "perf"):
                             self._ls()["mode"] = hw_mode
+                            self.schedule_save()
                             lbl, acc, _, _ = w.MODE_META.get(hw_mode, w.MODE_META["ent"])
                             self.toast.show(lbl, "Changed via Fn Hotkey", acc)
+                            self.bridge.state_changed.emit()
+                        if self.sync_led_from_hw():  # Fn LED on/off + brightness while hidden (two cheap reads / 5 s)
                             self.bridge.state_changed.emit()
                     except Exception:
                         pass
@@ -1021,7 +1066,10 @@ class NitroWindow(QMainWindow):
         self._drag_timer.timeout.connect(self._flush_drag_color)
         self._pending_color = None
 
+        self._pill_sig = {}
+        self._tray_sig = None
         self._build_ui()
+        self._no_wheel = w.install_no_wheel(self)
         self._build_tray()
 
         bridge.state_changed.connect(self.refresh_all)
@@ -1062,6 +1110,7 @@ class NitroWindow(QMainWindow):
             self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.core.sync_led_from_hw()
         self.refresh_all()
 
     def quit_app(self):
@@ -1539,11 +1588,18 @@ class NitroWindow(QMainWindow):
             self.bring_to_front()
 
     def _rebuild_tray_menu(self):
-        m = self.tray_menu
-        m.clear()
         c = self.core
         ls = c._ls()
         led = c._led()
+        sig = (tuple(c.store["profile_order"]), c.store.get("active_profile"),
+               tuple(c.store["rgb_preset_order"]), c.store.get("active_rgb_preset"),
+               ls.get("mode"), ls.get("fan"), bool(led.get("on", True)), led.get("fx_mode", "off"),
+               (c.charge_state or {}).get("what"), c.preferred_charge_window())
+        if sig == self._tray_sig:  # menu would be identical: don't tear it down on every colour-drag tick
+            return
+        self._tray_sig = sig
+        m = self.tray_menu
+        m.clear()
 
         act_open = QAction("Open NitroZone", m)
         font = act_open.font(); font.setBold(True); act_open.setFont(font)
@@ -1796,6 +1852,10 @@ class NitroWindow(QMainWindow):
         w.set_accent(self.btn_sel_all, "cyan" if len(self.selected_zones) == 5 else "")
 
     def _rebuild_pills(self, layout, mapping, order, active_name, on_click):
+        sig = (tuple(order), active_name)
+        if mapping and self._pill_sig.get(id(layout)) == sig:  # nothing changed: keep the existing buttons
+            return
+        self._pill_sig[id(layout)] = sig
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
@@ -1907,7 +1967,9 @@ class NitroWindow(QMainWindow):
             self._refresh_zone_strip()
 
             first_z = next(iter(self.selected_zones), 0)
-            self.picker.set_hex(led["logo"] if first_z == "logo" else led["zones"][first_z], notify=False)
+            target = (led["logo"] if first_z == "logo" else led["zones"][first_z]).lstrip("#").lower()
+            if self.picker.current_hex() != "#" + target:  # equal -> skip: set_hex re-derives HSV from 8-bit RGB and nudges the cursor
+                self.picker.set_hex(target, notify=False)
             self._rebuild_tray_menu()
         finally:
             self._syncing_ui = False

@@ -165,11 +165,26 @@ class FxController:
                     smooth_lvl = np.zeros(4, dtype=np.float32)
                     hue_shift = 0.0
                     next_send = 0.0
+                    was_paused = False
 
                     while self.running and self.mode in AUDIO_MODES:
                         m0 = self.mode
                         if m0 not in AUDIO_MODES:  # mode changed between the loop check and this read
                             break
+                        if not self._check_fn_sync():
+                            # Dimmed / Fn-paused: stop pulling audio just to throw it away (same pacing as _anim_loop).
+                            was_paused = True
+                            time.sleep(0.25)
+                            continue
+                        if was_paused:
+                            was_paused = False
+                            next_send = 0.0
+                            try:  # drop audio that piled up while paused so the first frame isn't stale
+                                avail = stream.get_read_available()
+                                if avail > 0:
+                                    stream.read(avail, exception_on_overflow=False)
+                            except Exception:
+                                pass
                         raw = stream.read(chunk, exception_on_overflow=False)
                         now = time.monotonic()
                         if now < next_send:

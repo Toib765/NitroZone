@@ -7,6 +7,8 @@ import os
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPointF,
     Property,
     QPropertyAnimation,
@@ -27,7 +29,9 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -275,6 +279,8 @@ QDialog, QMessageBox {
 
 
 def set_accent(btn, accent=""):
+    if btn.property("accent") == accent:  # unchanged: skip the costly unpolish/polish
+        return
     btn.setProperty("accent", accent)
     btn.style().unpolish(btn)
     btn.style().polish(btn)
@@ -732,6 +738,10 @@ class ColorStudio(QWidget):
         r, g, b = colorsys.hsv_to_rgb(self.h % 1.0, self.s, self.v)
         return int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
 
+    def current_hex(self):
+        r, g, b = self._current_rgb()
+        return f"#{r:02x}{g:02x}{b:02x}"
+
     def _on_sv(self, s, v):
         self.s, self.v = s, v
         self._sync_ui()
@@ -798,3 +808,24 @@ class ColorStudio(QWidget):
                 self._spins[ch].setValue(val)
         finally:
             self._syncing = False
+
+
+class NoWheelFilter(QObject):
+    """Ignore the mouse wheel on combo boxes / sliders / spin boxes until they have been clicked (focused).
+    The event is *ignored* (not just swallowed) so Qt hands it to the parent QScrollArea and the page scrolls
+    instead of flipping a setting by accident."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
+
+
+def install_no_wheel(root):
+    flt = NoWheelFilter(root)
+    for cls in (QComboBox, QSlider, QAbstractSpinBox):
+        for widget in root.findChildren(cls):
+            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            widget.installEventFilter(flt)
+    return flt
