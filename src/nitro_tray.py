@@ -1,5 +1,5 @@
 r"""
-nitro_tray.py - NitroZone v2.0.4 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
+nitro_tray.py - NitroZone v2.0.5 (PySide6 Qt UI + QSystemTrayIcon + Built-in Laptop Kbd Idle Dim).
 """
 import ctypes
 import faulthandler
@@ -38,7 +38,7 @@ import nitroctl as n
 import nitro_toast
 import nitro_widgets as w
 
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 DLL_PATH = n.find_dll()
 DATA_DIR = n.DATA_DIR
 ERROR_LOG_MAX_BYTES = 512 * 1024
@@ -236,6 +236,8 @@ class NitroCore:
         self._save_timer = None
         self._save_pending = False
         self._save_lock = threading.Lock()
+        self._appset_timer = None  # debounced LED AppSettings commit after a colour drag settles
+        self._appset_lock = threading.Lock()
         self._profile_gen = 0
         self._profile_lock = threading.Lock()
         self._idle_dimmed = False
@@ -545,6 +547,7 @@ class NitroCore:
         if 1 <= hw_br <= 4:
             led["brightness"] = int(hw_br)
         self.toast.show(f"LEDs: {'ON' if hw_on else 'OFF'}", f"Brightness {led['brightness']}/4 (Fn Key)", "#00d4ff" if hw_on else "#94a3b8")
+        self.schedule_save()
         self.bridge.state_changed.emit()
 
     def _stop_fx_only(self):
@@ -555,6 +558,8 @@ class NitroCore:
     def _apply_hw_led(self, fade=False, update_appset=True):
         if not self.h:
             return
+        if update_appset:  # a full write (effect, preset, power, fade) supersedes a pending post-drag commit
+            self._cancel_led_commit()
         led = self._led()
         lvl = int(led.get("brightness", 4)) if led.get("on", True) else 0
         zones = [c.lstrip("#") for c in led["zones"]]
@@ -586,6 +591,7 @@ class NitroCore:
     def set_led_colors(self, zones, logo, smooth=False):
         self._reset_idle_for_manual_led()
         led = self._led()
+        was_on = led.get("on", True)
         led["zones"] = [c.lstrip("#").lower() for c in zones]
         led["logo"] = logo.lstrip("#").lower()
         led["on"] = True
@@ -593,9 +599,40 @@ class NitroCore:
             led["brightness"] = 4
         if led.get("fx_mode", "off") != "off":
             self._stop_fx_only()
-        self._apply_hw_led(fade=smooth)
+        # Drag tick (smooth=False): send just the frame; AppSettings are written once when the drag settles
+        # (the picker's drag paths never send a final smooth=True commit, so a debounced commit does it).
+        # If the LEDs were off, the very first tick must also write the 'on' flag, otherwise the Fn-sync poll reads
+        # the stale 0 mid-drag, flips the UI back to OFF and the debounced commit aborts.
+        commit_now = smooth or not was_on
+        self._apply_hw_led(fade=smooth, update_appset=commit_now)
+        if commit_now:
+            self._cancel_led_commit()
+        else:
+            self._schedule_led_commit()
         self.schedule_save()
         self.bridge.state_changed.emit()
+
+    def _schedule_led_commit(self):
+        with self._appset_lock:
+            if self._appset_timer:
+                self._appset_timer.cancel()
+            self._appset_timer = threading.Timer(0.5, self._commit_led_appset)
+            self._appset_timer.daemon = True
+            self._appset_timer.start()
+
+    def _cancel_led_commit(self):
+        with self._appset_lock:
+            if self._appset_timer:
+                self._appset_timer.cancel()
+                self._appset_timer = None
+
+    def _commit_led_appset(self):
+        with self._appset_lock:
+            self._appset_timer = None
+        led = self._led()
+        if not self.h or self._idle_dimmed or not led.get("on", True) or led.get("fx_mode", "off") != "off":
+            return
+        self._apply_hw_led(fade=False, update_appset=True)
 
     def set_hw_effect(self, eff):
         self._reset_idle_for_manual_led()
@@ -1036,6 +1073,13 @@ class NitroCore:
                 self._save_timer.cancel()
                 self._save_timer = None
         self.stop_evt.set()
+        with self._appset_lock:
+            pending_led = self._appset_timer is not None
+            if self._appset_timer:
+                self._appset_timer.cancel()
+                self._appset_timer = None
+        if pending_led:  # quit right after a colour drag: still write the LED AppSettings
+            self._commit_led_appset()
         if pending:
             self._commit_save()
         n.cancel_fade()
