@@ -1,4 +1,4 @@
 PySide6
 pillow
 numpy
-pyaudiowpatch
+PyAudioWPatch; sys_platform == "win32"

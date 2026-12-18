@@ -15,3 +15,6 @@ __pycache__/
 # Repository documentation
 *.md
 !README.md
+!docs/*.md
+.ruff_cache/
+nitrozone_bundle.txt

@@ -1,0 +1,67 @@
+"""Offline, read-only validation of CC40 records from dchu_log_*.txt."""
+
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from nitrozone.backends.windows.sensors import status
+from nitrozone.backends.windows.protocol import fan_table
+
+
+class Capture:
+    """Only two read methods exist. No native transport or hardware operations."""
+
+    def __init__(self, sample):
+        self.sample = sample
+
+    def get_buffer(self, cmd):
+        if cmd != 12:
+            raise ValueError("Only temperature and fan status can be decoded")
+        return 12, self.sample
+
+    def read_appset(self, group, key, length):
+        return bytes(length)
+
+
+def summarize(folder):
+    counts = Counter()
+    tables = {fan_table(mode): mode for mode in ("ent", "perf")}
+    for path in sorted(folder.glob("dchu_log_*.txt")):
+        counts["capture files"] += 1
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if "[CC40:" not in line:
+                    continue
+                code = re.search(r" (ReadAppSettings|WriteAppSettings) .* ret=(-?\d+)", line)
+                if code:
+                    counts[f"{code[1]} result {code[2]}"] += 1
+                block = re.search(r"GetDCHU_Data_Buffer cmd=0xC\(12\) out=\[([a-f0-9 ]+)\] ret=12\b", line, re.I)
+                if block:
+                    sample = status(Capture(bytes.fromhex(block[1])))
+                    if sample["ret"] != 12:
+                        counts["short sensor records"] += 1
+                        continue
+                    counts["decoded sensor records"] += 1
+                    if sample["suspect"]:
+                        counts["unverified sensor records"] += 1
+                    if sample["gpu"] is None:
+                        counts["GPU sleep markers"] += 1
+                table = re.search(r"SetDCHU_DataEx .*data=\[(29 [a-f0-9 ]+)\]", line, re.I)
+                if table:
+                    match = tables.get(bytes.fromhex(table[1]), "other")
+                    counts[f"fan table {match}"] += 1
+    return counts
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path, help="Folder containing original DCHU text logs")
+    args = parser.parse_args()
+    result = summarize(args.folder)
+    if not result:
+        parser.error("No matching log files found")
+    for name, count in sorted(result.items()):
+        print(f"{name:<36} {count:>6}")

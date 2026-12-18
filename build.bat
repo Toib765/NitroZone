@@ -2,11 +2,19 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==== NitroZone v2.0.5 (PySide6): build ====
+echo ==== NitroZone v2.1.0 (PySide6): build ====
 echo Installing/verifying dependencies...
 python -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 (
     echo pip install failed.
+    pause
+    exit /b 1
+)
+
+echo Running device-free tests...
+python -m unittest discover -s tests -b
+if errorlevel 1 (
+    echo Tests failed. Build stopped.
     pause
     exit /b 1
 )
@@ -27,9 +35,9 @@ python -m PyInstaller ^
   --workpath "%CD%\build" ^
   --specpath "%CD%\build" ^
   --paths "%CD%\src" ^
-  --hidden-import nitro_widgets ^
-  --hidden-import nitro_fx ^
-  --hidden-import nitro_toast ^
+  --hidden-import nitrozone.ui.components ^
+  --hidden-import nitrozone.effects.engine ^
+  --hidden-import nitrozone.backends.windows.toast ^
   --collect-binaries pyaudiowpatch ^
   --exclude-module PySide6.QtWebEngineCore ^
   --exclude-module PySide6.QtWebEngineWidgets ^
