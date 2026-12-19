@@ -115,3 +115,40 @@ def set_refresh_rate(hz):
     except Exception as e:
         print("refresh_rate error:", e)
         return False
+
+
+def device_labels():
+    """Best-effort metadata, read once by the worker. Never used to authorize writes."""
+    from .compat import read_identity
+
+    model, cpu, gpu = "Windows PC", "Processor", "Graphics processor"
+    try:
+        product = read_identity().get("SystemProductName")
+        if product:
+            model = "Acer Nitro  AN516-74G1" if "AN516-74G1" in product.upper() else product
+    except (OSError, RuntimeError):
+        pass
+    if os.name != "nt":
+        return model, cpu, gpu
+    import winreg
+    import re
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+            name = re.sub(r"(\(R\)|\(TM\)|\d+th Gen |Intel )", "", name, flags=re.I).strip()
+            cpu = name or cpu
+    except OSError:
+        pass
+    try:
+        data = _DISPLAY_DEVICEW()
+        data.cb = ctypes.sizeof(data)
+        index = 0
+        while ctypes.windll.user32.EnumDisplayDevicesW(None, index, ctypes.byref(data), 0):
+            if "nvidia" in data.DeviceString.lower():
+                gpu = data.DeviceString.removeprefix("NVIDIA ").removesuffix(" Laptop GPU")
+                break
+            index += 1
+    except OSError:
+        pass
+    return model, cpu, gpu

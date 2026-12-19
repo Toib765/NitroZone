@@ -1,14 +1,14 @@
 """Qt window, navigation, and tray lifetime."""
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QMainWindow,
-    QPushButton,
+    QPlainTextEdit,
     QScrollArea,
     QStackedWidget,
     QVBoxLayout,
@@ -16,17 +16,35 @@ from PySide6.QtWidgets import (
 )
 
 from nitrozone.ui import components as w
-
-from nitrozone.version import VERSION
-from nitrozone.ui.pages.performance import PerformancePageMixin
-from nitrozone.ui.pages.lighting import LightingPageMixin
-from nitrozone.ui.tray import TrayMixin
 from nitrozone.ui.actions import WindowActionsMixin
+from nitrozone.ui.brand import app_icon
+from nitrozone.ui.components.layout import (
+    Choice,
+    button,
+    frame,
+    label,
+    row,
+    rule,
+)
+from nitrozone.ui.icons import icon
+from nitrozone.ui.pages.battery import BatteryMixin
+from nitrozone.ui.pages.lighting import LightingPageMixin
+from nitrozone.ui.pages.overview import OverviewMixin
+from nitrozone.ui.pages.system import SystemMixin
 from nitrozone.ui.refresh import WindowRefreshMixin
+from nitrozone.ui.tray import TrayMixin
+from nitrozone.version import VERSION
 
 
 class NitroWindow(
-    PerformancePageMixin, LightingPageMixin, TrayMixin, WindowActionsMixin, WindowRefreshMixin, QMainWindow
+    OverviewMixin,
+    BatteryMixin,
+    SystemMixin,
+    LightingPageMixin,
+    TrayMixin,
+    WindowActionsMixin,
+    WindowRefreshMixin,
+    QMainWindow,
 ):
     def __init__(self, core, bridge):
         super().__init__()
@@ -38,10 +56,14 @@ class NitroWindow(
         self._syncing_ui = False
         self._last_tray_mode = None
 
-        self.setWindowTitle(f"NitroZone v{VERSION}" + ("  •  DEMO — simulated device" if core.demo else ""))
-        self.resize(980, 740)
-        self.setMinimumSize(840, 620)
-        self.setWindowIcon(w.make_tray_icon(self.view._ls().get("mode", "ent")))
+        self.setWindowTitle("NitroZone")
+        self.preview = "win"
+        self.reading, self.power_reading = ({}, []), (None, None)
+        self.confirming, self.mux_busy = None, False
+        screen = self.screen().availableGeometry()
+        self.resize(min(1000, screen.width() - 32), min(810, screen.height() - 56))
+        self.setMinimumSize(854, 570)
+        self.setWindowIcon(app_icon())
 
         self._drag_timer = QTimer(self)
         self._drag_timer.setSingleShot(True)
@@ -49,12 +71,13 @@ class NitroWindow(
         self._drag_timer.timeout.connect(self._flush_drag_color)
         self._pending_color = None
 
-        self._pill_sig = {}
         self._tray_sig = None
         self._build_ui()
         self._no_wheel = w.install_no_wheel(self)
         self._build_tray()
 
+        bridge.power_changed.connect(self.on_power, Qt.ConnectionType.QueuedConnection)
+        bridge.mux_finished.connect(self.finish_switch, Qt.ConnectionType.QueuedConnection)
         bridge.notice.connect(self.show_notice, Qt.ConnectionType.QueuedConnection)
         bridge.stale.connect(self.on_stale, Qt.ConnectionType.QueuedConnection)
         bridge.state_changed.connect(self.refresh_all, Qt.ConnectionType.QueuedConnection)
@@ -82,6 +105,7 @@ class NitroWindow(
         elif self.core.quitting or QApplication.instance().closingDown():
             event.accept()
         else:
+            self.log_dialog.hide()
             event.ignore()
             self.core.window_visible = False
             self.hide()
@@ -99,6 +123,7 @@ class NitroWindow(
         self.raise_()
         self.activateWindow()
         self.core.post(self.core.sync_led_from_hw)
+        self.core.post(self.core.refresh_graphics)
         self.refresh_all()
 
     def quit_app(self):
@@ -113,98 +138,104 @@ class NitroWindow(
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-
-        top = QFrame()
-        top.setObjectName("topBar")
-        tl = QHBoxLayout(top)
-        tl.setContentsMargins(16, 10, 16, 10)
-        tl.setSpacing(10)
-
-        logo = QLabel("⚡")
-        logo.setFixedSize(28, 28)
-        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo.setStyleSheet(
-            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #00d4ff,stop:1 #ff2a6d);"
-            "color: #090c12; font-weight: 900; font-size: 14px; border-radius: 8px;"
-        )
-        title = QLabel("NITROZONE")
-        title.setStyleSheet("font-size: 15px; font-weight: 800; letter-spacing: 0.8px;")
-        ver = QLabel("DEMO" if self.core.demo else f"v{VERSION}")
-        ver.setObjectName("badge")
-        ver.setStyleSheet("color: #94a3b8; border-radius: 10px; padding: 2px 7px;")
-
-        pill = QFrame()
-        pill.setObjectName("pill")
-        pl = QHBoxLayout(pill)
-        pl.setContentsMargins(10, 4, 12, 4)
-        pl.setSpacing(8)
-        self.conn_dot = QLabel("●")
-        self.conn_dot.setStyleSheet("color: #22c55e; font-size: 10px;")
-        self.hdr_tele = QLabel("CPU --°C  |  GPU --°C  |  Fans -- / -- RPM")
-        self.hdr_tele.setStyleSheet("font-size: 12px; font-weight: 600;")
-        pl.addWidget(self.conn_dot)
-        pl.addWidget(self.hdr_tele)
-
-        tl.addWidget(logo)
-        tl.addWidget(title)
-        tl.addWidget(ver)
-        tl.addWidget(pill)
-        tl.addStretch(1)
-
-        p_lbl = QLabel("Profiles")
-        p_lbl.setObjectName("muted")
-        tl.addWidget(p_lbl)
-        self.prof_layout = QHBoxLayout()
-        self.prof_layout.setSpacing(5)
-        tl.addLayout(self.prof_layout)
-        self.prof_btns = {}
-
-        btn_psave = QPushButton("Save")
-        btn_psave.setProperty("size", "sm")
-        btn_psave.clicked.connect(lambda: self.request(self.core.save_global_profile))
-        btn_pren = QPushButton("Rename")
-        btn_pren.setProperty("size", "sm")
-        btn_pren.clicked.connect(self.rename_global_dialog)
-        tl.addWidget(btn_psave)
-        tl.addWidget(btn_pren)
-        outer.addWidget(top)
-
-        nav = QHBoxLayout()
-        nav.setContentsMargins(16, 10, 16, 4)
-        nav.setSpacing(8)
-        self.btn_tab_perf = QPushButton("⚡  Performance && System")
-        self.btn_tab_perf.setObjectName("tabBtn")
-        self.btn_tab_perf.clicked.connect(lambda: self.switch_tab(0))
-        self.btn_tab_led = QPushButton("✦  Lighting Studio")
-        self.btn_tab_led.setObjectName("tabBtn")
-        self.btn_tab_led.clicked.connect(lambda: self.switch_tab(1))
-        nav.addWidget(self.btn_tab_perf)
-        nav.addWidget(self.btn_tab_led)
-        nav.addStretch(1)
-        if self.core.demo:
-            note = QLabel("Simulated device   •   Changes last for this session")
-            note.setStyleSheet("color: #fbbf24; font-weight: 600;")
-            nav.addWidget(note)
-        outer.addLayout(nav)
-
+        outer.addWidget(self._build_header())
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        body.addWidget(self._build_rail())
         self.stack = QStackedWidget()
-        self.perf_scroll = self._wrap_scroll(self._build_perf_page())
-        self.led_scroll = self._wrap_scroll(self._build_led_page())
-        self.stack.addWidget(self.perf_scroll)
-        self.stack.addWidget(self.led_scroll)
-        outer.addWidget(self.stack, 1)
+        for builder in (self.build_overview, self.build_lighting, self.build_battery, self.build_system):
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setWidget(builder())
+            self.stack.addWidget(area)
+        body.addWidget(self.stack, 1)
+        outer.addLayout(body, 1)
+        self._build_log()
         self.switch_tab(0)
 
-    def _wrap_scroll(self, widget):
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        widget.setObjectName("pageBg")
-        sc.setWidget(widget)
-        return sc
+    def _build_header(self):
+        top, bar = frame("topBar", QHBoxLayout, (21, 0, 20, 0), 11)
+        top.setFixedHeight(68)
+        mark = label()
+        mark.setFixedSize(36, 36)
+        mark.setPixmap(app_icon().pixmap(QSize(36, 36), self.devicePixelRatioF()))
+        bar.addWidget(mark)
+        bar.addWidget(label("NitroZone", "brand"))
+        separator = rule()
+        separator.setFixedSize(1, 22)
+        bar.addSpacing(6)
+        bar.addWidget(separator)
+        bar.addSpacing(6)
+        model = label(self.core.device_labels[0])
+        model.setMaximumWidth(300)
+        bar.addWidget(model)
+        bar.addStretch()
+        context = "Sample data" if self.core.demo else "Windows"
+        self.header_version = label(f"{context}    ·    v{VERSION}")
+        bar.addWidget(self.header_version)
+        if self.core.demo:
+            self.environment = Choice(
+                "Simulation environment",
+                {"win": "Windows demo", "linux": "CachyOS demo", "offline": "Offline demo"},
+                self.change_preview,
+                162,
+            )
+            bar.addWidget(self.environment)
+        return top
+
+    def _build_rail(self):
+        rail, layout = frame("rail", pad=(10, 18, 10, 17), gap=6)
+        rail.setFixedWidth(167)
+        self.navigation = []
+        for i, name in enumerate(("Overview", "Lighting", "Battery", "System")):
+            action = lambda idx=i: self.switch_tab(idx)
+            control = button("  " + name, action, "nav", symbol=name)
+            control.setFixedHeight(46)
+            control.setAccessibleName(name)
+            control.setToolTip(f"{name}  ·  Ctrl+{i + 1}")
+            QShortcut(f"Ctrl+{i + 1}", self, activated=action)
+            layout.addWidget(control)
+            self.navigation.append(control)
+        layout.addStretch()
+        log = button("  Activity log", self.toggle_log, "log", symbol="log")
+        log.setFixedHeight(40)
+        layout.addWidget(log)
+        layout.addSpacing(4)
+        layout.addWidget(rule())
+        layout.addSpacing(8)
+        self.conn_dot = label()
+        self.conn_dot.setFixedSize(8, 8)
+        self.health = label("", "status")
+        self.backend = label("", "small")
+        health = row(self.conn_dot, self.health, None)
+        health.setContentsMargins(13, 0, 0, 0)
+        layout.addLayout(health)
+        self.backend.setContentsMargins(13, 0, 0, 0)
+        layout.addWidget(self.backend)
+        return rail
+
+    def _build_log(self):
+        self.log_dialog = QDialog(self)
+        self.log_dialog.setWindowTitle("NitroZone  ·  Activity log")
+        self.log_dialog.resize(695, 415)
+        layout = QVBoxLayout(self.log_dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.document().setMaximumBlockCount(1200)
+        layout.addLayout(row(label("Activity log", "cardTitle"), None, button("Clear", self.clear_log)))
+        layout.addWidget(self.log_box)
+        w.apply_dark_titlebar(self.log_dialog)
 
     def switch_tab(self, idx):
+        if idx != 3 and self.confirming:
+            self.cancel_switch()
         self.stack.setCurrentIndex(idx)
-        for i, b in enumerate((self.btn_tab_perf, self.btn_tab_led)):
-            b.setProperty("active", "true" if i == idx else "false")
-            b.style().unpolish(b)
-            b.style().polish(b)
+        for i, control in enumerate(self.navigation):
+            color = "#5cdcfb" if i == idx else "#a6b3c5"
+            control.setIcon(icon(control.accessibleName(), color))
+            w.set_accent(control, "on" if i == idx else "")
+        if idx == 3 and not self.core.demo:
+            self.core.post(self.core.refresh_graphics, key="check-displays")

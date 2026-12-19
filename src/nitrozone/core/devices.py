@@ -2,6 +2,7 @@
 
 import nitroctl as n
 from nitrozone import modes as w
+from .graphics import switch_target
 from nitrozone.services.worker import on_worker
 
 
@@ -117,11 +118,25 @@ class DeviceActions:
         self._notify()
 
     @on_worker
+    def refresh_graphics(self):
+        if not self.demo:
+            self.gpu_mux = n.detect_gpu_mux()
+            self._notify()
+
+    @on_worker
     def switch_gpu_mux(self, target):
-        if not self.h or target not in ("discrete", "mshybrid"):
+        current = getattr(self, "gpu_mux", "unknown")
+        pending = getattr(self, "pending_mux", None)
+        if not target or target != switch_target(current, pending):
             return False
-        if getattr(self, "pending_mux", None) == target:
-            return True
+        if not self.h or not self.h.ready:
+            return False
+        if not self.demo:
+            # Monitor topology may have changed while the confirmation was open.
+            self.gpu_mux = n.detect_gpu_mux()
+            if target != switch_target(self.gpu_mux, self.pending_mux):
+                self._notify()
+                return False
         if not n.set_gpu_mux(self.h, target):
             self.toast.show("GPU MUX Switch Failed", "BIOS driver did not respond", "#ff2a6d")
             self.bridge.notice.emit("GPU mode", "The requested change was not confirmed.")
@@ -129,6 +144,15 @@ class DeviceActions:
         self.pending_mux = target
         self._notify()
         self.toast.show("GPU change pending", "Restart manually when ready.", "#00d4ff")
+        return True
+
+    @on_worker
+    def simulate_gpu_restart(self):
+        """Complete only the simulated GPU transition without touching the OS."""
+        if not self.demo or self.pending_mux is None:
+            return False
+        self.gpu_mux, self.pending_mux = self.pending_mux, None
+        self._notify()
         return True
 
     @on_worker

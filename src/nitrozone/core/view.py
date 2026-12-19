@@ -14,6 +14,7 @@ def charge_window(store):
 class ViewState:
     def __init__(self, core):
         self.store = deepcopy(core.store)
+        self.calibration_id = core.calibration_id
         self.connected = bool(core.h and core.h.ready)
         self.connection_error = core.connection_error
         self.charge_state = deepcopy(core.charge_state)

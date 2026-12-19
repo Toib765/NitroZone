@@ -17,4 +17,3 @@ __pycache__/
 !README.md
 !docs/*.md
 .ruff_cache/
-nitrozone_bundle.txt

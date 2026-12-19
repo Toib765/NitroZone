@@ -31,6 +31,7 @@ def summarize(folder):
     tables = {fan_table(mode): mode for mode in ("ent", "perf")}
     for path in sorted(folder.glob("dchu_log_*.txt")):
         counts["capture files"] += 1
+        previous = {}
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 if "[CC40:" not in line:
@@ -49,6 +50,20 @@ def summarize(folder):
                         counts["unverified sensor records"] += 1
                     if sample["gpu"] is None:
                         counts["GPU sleep markers"] += 1
+                frame = re.search(r"\[(CC40:\d+)\] SetDCHU_DataEx .*?data=\[(2c [a-f0-9 ]+)\].*?ret=4\b", line, re.I)
+                if frame:
+                    packet = bytes.fromhex(frame[2])
+                    if len(packet) == 256:
+                        counts["accepted CC40 light packets"] += 1
+                        last = previous.get(frame[1])
+                        if (
+                            last
+                            and last[:33] == packet[:33]
+                            and last[33:36] != packet[33:36]
+                            and last[36:] == packet[36:]
+                        ):
+                            counts["only lid RGB changed"] += 1
+                        previous[frame[1]] = packet
                 table = re.search(r"SetDCHU_DataEx .*data=\[(29 [a-f0-9 ]+)\]", line, re.I)
                 if table:
                     match = tables.get(bytes.fromhex(table[1]), "other")

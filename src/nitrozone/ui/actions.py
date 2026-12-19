@@ -1,6 +1,5 @@
 """NitroWindow WindowActionsMixin component."""
 
-from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
@@ -10,16 +9,12 @@ class WindowActionsMixin:
         if self._pending_color:
             self._drag_timer.stop()
             self._flush_drag_color()
-        self.core.post(action, *args, **kwargs)
+        if self.preview == "win":
+            return self.core.post(action, *args, **kwargs)
 
     def show_notice(self, title, text):
         if not self.core.quitting:
             QMessageBox.warning(self, title, text)
-
-    def on_stale(self):
-        self.hdr_tele.setText("Waiting for telemetry…")
-        self.lbl_g_temp.setText("Unavailable")
-        self.lbl_g_fan.setText("Unavailable")
 
     def _upd_setting(self, key, val):
         if not self._syncing_ui:
@@ -30,39 +25,30 @@ class WindowActionsMixin:
             self.request(self.core.update_led_param, key, val, key=("slider", key))
 
     def _on_slider(self, key, val):
+        if self._syncing_ui or not self.writable:
+            return
+        if key in self.effect_controls and not self.effect_controls[key][1].isEnabled():
+            return
         self._refresh_slider_labels()
-        if not self._syncing_ui:
-            self.request(self.core.update_led_param, key, val, key=("slider", key))
-
-    def on_fan_click(self, fan):
-        self.request(self.core.set_fan_mode, fan)
+        self.request(self.core.update_led_param, key, val, key=("slider", key))
 
     def on_charge_limit(self):
-        self.request(
-            self.core.set_charge, "limit", int(self.cb_ch_start.currentText()), int(self.cb_ch_stop.currentText())
-        )
+        self.request(self.core.set_charge, "limit", self.cb_ch_start.currentData(), self.cb_ch_stop.currentData())
 
     def on_charge_full(self):
         self.request(self.core.set_charge, "full")
 
-    def confirm_mux(self, target):
-        if self.view.pending_mux == target:
-            return
-        label = "Discrete GPU Only" if target == "discrete" else "MSHybrid"
-        message = (
-            "This is a simulation. No device settings will change."
-            if self.core.demo
-            else "Restart Windows manually when you are ready. NitroZone will leave your apps open."
-        )
+    def delete_rgb_dialog(self):
+        name = self.view.store.get("active_rgb_preset", "")
         res = QMessageBox.question(
             self,
-            "Change GPU mode",
-            f"Select {label} for the next restart?\n\n{message}",
+            "Delete lighting preset",
+            f"Delete {name}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if res == QMessageBox.StandardButton.Yes:
-            self.request(self.core.switch_gpu_mux, target)
+            self.request(self.core.delete_rgb_preset)
 
     def rename_global_dialog(self):
         cur = self.view.store.get("active_profile", "Daily")
@@ -82,32 +68,28 @@ class WindowActionsMixin:
             self.request(self.core.rename_rgb_preset, txt.strip())
 
     def toggle_log(self):
-        vis = not self.log_box.isVisible()
-        self.log_box.setVisible(vis)
-        self.btn_log_clear.setVisible(vis)
-        self.btn_log_toggle.setText("Hide Activity Log ▾" if vis else "Show Activity Log ▸")
-        if vis:
+        if self.log_dialog.isVisible():
+            self.log_dialog.hide()
+        else:
+            self.log_dialog.show()
             self.log_box.moveCursor(QTextCursor.MoveOperation.End)
-            self.log_box.ensureCursorVisible()
-            QTimer.singleShot(
-                30,
-                lambda: self.perf_scroll.verticalScrollBar().setValue(self.perf_scroll.verticalScrollBar().maximum()),
-            )
 
     def clear_log(self):
         self.core.logger.clear()
         self.log_box.clear()
 
-    def toggle_zone(self, key):
-        if key in self.selected_zones:
-            if len(self.selected_zones) > 1:
+    def toggle_zone(self, key, additive=False):
+        if additive:
+            if key in self.selected_zones and len(self.selected_zones) > 1:
                 self.selected_zones.remove(key)
+                key = next(iter(self.selected_zones))
+            else:
+                self.selected_zones.add(key)
         else:
-            self.selected_zones.add(key)
+            self.selected_zones = {key}
         led = self.view._led()
-        if key in self.selected_zones:
-            hx = led["logo"] if key == "logo" else led["zones"][key]
-            self.picker.set_hex(hx, notify=False)
+        zones, logo = self._pending_color or (led["zones"], led["logo"])
+        self.picker.set_hex(logo if key == "logo" else zones[key], notify=False)
         self._refresh_zone_strip()
 
     def select_all_zones(self):
@@ -115,12 +97,9 @@ class WindowActionsMixin:
         self.picker.set_hex(self.view._led()["zones"][0], notify=False)
         self._refresh_zone_strip()
 
-    def select_solo_zone(self):
-        self.selected_zones = {0}
-        self.picker.set_hex(self.view._led()["zones"][0], notify=False)
-        self._refresh_zone_strip()
-
     def on_color_picked(self, hx, smooth):
+        if not self.writable:
+            return
         led = self.view._led()
         previous, logo = self._pending_color or (led["zones"], led["logo"])
         zones = list(previous)
@@ -130,12 +109,13 @@ class WindowActionsMixin:
                 logo = clean
             else:
                 zones[z] = clean
+        self._lid_only = self.selected_zones == {"logo"} and (not self._pending_color or self._lid_only)
         self._pending_color = (zones, logo)
         self._refresh_zone_strip()
         if smooth:
             self._drag_timer.stop()
             self._pending_color = None
-            self.core.post(self.core.set_led_colors, zones, logo, smooth=True, key="color")
+            self.core.post(self.core.set_led_colors, zones, logo, smooth=True, lid_only=self._lid_only, key="color")
         else:
             if not self._drag_timer.isActive():
                 self._drag_timer.start()
@@ -144,32 +124,33 @@ class WindowActionsMixin:
         if self._pending_color:
             zones, logo = self._pending_color
             self._pending_color = None
-            self.core.post(self.core.set_led_colors, zones, logo, smooth=False, key="color")
+            self.core.post(self.core.set_led_colors, zones, logo, smooth=False, lid_only=self._lid_only, key="color")
+
+    def on_stale(self):
+        self.on_telemetry({}, [])
 
     def on_telemetry(self, pt, hist):
-        def label(key):
-            if key in pt.get("suspect", ()):
-                return f"raw {pt[key]}?"
-            return "Sleep" if pt[key] is None else f"{pt[key]}°C"
+        self.reading = pt, hist
+        self.display_readings()
 
-        cpu, gpu = label("cpu"), label("gpu")
-        self.hdr_tele.setText(f"CPU {cpu}  |  GPU {gpu}  |  Fans {pt['fan1']} / {pt['fan2']} RPM")
-        self.lbl_g_temp.setText(f"CPU {cpu}  •  GPU {gpu}")
-        self.hdr_tele.setToolTip("Unverified raw sensor value. Check Acer Control Center." if pt.get("suspect") else "")
-        self.lbl_g_fan.setText(f"CPU {pt['fan1']} RPM  •  GPU {pt['fan2']} RPM")
-        self.temp_chart.set_history(hist)
-        self.fan_chart.set_history(hist)
+    def display_readings(self):
+        pt, history = self.reading
+        if self.preview == "offline" or not self.view.connected:
+            pt, history = {}, []
+        if self.preview == "linux":
+            self.cpu.display({"cpu": pt.get("cpu")} if pt else {}, history)
+            self.gpu.display({}, [])
+        else:
+            self.cpu.display(pt, history)
+            self.gpu.display(pt, history)
 
     def on_fx_preview(self, cols):
-        if not self.isVisible() or self.stack.currentIndex() != 1:
+        if not self.isVisible() or self.stack.currentIndex() != 1 or not self.writable:
             return
-        if self.view._led().get("fx_mode", "off") == "off":
-            return
-        for key, hx in zip((0, 1, 2, 3, "logo"), cols):
-            self.zone_tiles[key].set_visual(hx)
+        self._refresh_zone_strip(cols)
 
     def on_fx_status(self, txt):
-        self.fx_badge.setText(txt)
+        self.fx_badge.setText(txt if self.writable else "Lighting unavailable")
 
     def on_log_line(self, s):
         cur = self.log_box.textCursor()

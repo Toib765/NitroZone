@@ -109,10 +109,14 @@ class _SPS(ctypes.Structure):
     ]
 
 
-def on_ac():
-    if not _IS_WIN:
-        return None
+def power_status():
+    """Windows supplies AC state and charge level independently of the BIOS driver."""
     s = _SPS()
-    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
-        return None
-    return {0: False, 1: True}.get(s.ACLineStatus)
+    if not _IS_WIN or not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
+        return None, None
+    percent = s.BatteryLifePercent if s.BatteryLifePercent <= 100 and s.BatteryFlag != 128 else None
+    return {0: False, 1: True}.get(s.ACLineStatus), percent
+
+
+def on_ac():
+    return power_status()[0]

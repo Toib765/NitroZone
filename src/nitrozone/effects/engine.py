@@ -15,6 +15,7 @@ class FxController(AudioMixin):
         on_preview=None,
         on_status=None,
         on_fn_sync=None,
+        compose_frame=None,
         *,
         worker=None,
         temperature=None,
@@ -30,6 +31,7 @@ class FxController(AudioMixin):
         self.on_preview = on_preview
         self.on_status = on_status
         self.on_fn_sync = on_fn_sync
+        self.compose_frame = compose_frame
 
         self.mode = "off"
         self.running = True
@@ -122,6 +124,10 @@ class FxController(AudioMixin):
                 or not self._check_fn_sync()
             ):
                 return
+            if self.compose_frame:
+                colors = self.compose_frame(colors)
+                if colors is None:
+                    return
             sent = self.h.send_zones_fast(
                 *colors,
                 brightness_idx=self.brightness,
@@ -151,7 +157,8 @@ class FxController(AudioMixin):
             interval = self._frame_interval()
 
             if getattr(self, "demo", False) and (m in AUDIO_MODES or m == "ambient"):
-                self._apply(*demo_frame(t, m in AUDIO_MODES), expect_mode=m, generation=generation)
+                t += dt
+                self._apply(*demo_frame(t, m in AUDIO_MODES, self.sens), expect_mode=m, generation=generation)
                 time.sleep(interval)
             elif m == "ambient":
                 if self.on_battery:
@@ -164,7 +171,7 @@ class FxController(AudioMixin):
                         stripes = image.convert("RGB") if image.mode != "RGB" else image
                         small = stripes.resize((4, 1), Image.Resampling.BOX, reducing_gap=3.0)
                         colors = [small.getpixel((i, 0)) for i in range(4)]
-                        logo = tuple(sum(ch) // 4 for ch in zip(*colors))
+                        logo = tuple(sum(ch) // 4 for ch in zip(*colors, strict=True))
                     self._apply(*colors, logo, expect_mode=m, generation=generation)
                 except Exception as exc:
                     self._emit_status(f"Screen capture unavailable: {exc}")

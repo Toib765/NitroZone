@@ -13,6 +13,7 @@ from nitrozone.version import VERSION
 def _run(demo, minimized):
     from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
     from nitrozone.ui.components import DARK_QSS
+    from nitrozone.ui.brand import app_icon
     from nitrozone.ui.signals import SignalBridge
     from nitrozone.ui.window import NitroWindow
     from nitrozone.core.controller import NitroCore
@@ -26,6 +27,9 @@ def _run(demo, minimized):
             return 0
         dll_path = find_dll()
     app = QApplication([sys.argv[0]])
+    app.setApplicationName("NitroZone")
+    app.setApplicationDisplayName("NitroZone")
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(DARK_QSS)
@@ -54,7 +58,9 @@ def _run(demo, minimized):
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description="NitroZone laptop controls")
     parser.add_argument("--version", action="version", version=f"NitroZone {VERSION}")
-    parser.add_argument("--demo", action="store_true", help="Run a simulated session without hardware or saved changes")
+    parser.add_argument(
+        "--demo", action="store_true", help="Run a simulated session without hardware or saved changes"
+    )
     parser.add_argument("--minimized", action="store_true", help="Start in the Windows system tray")
     args = parser.parse_args()
     if args.demo:

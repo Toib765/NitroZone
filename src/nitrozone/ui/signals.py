@@ -10,3 +10,5 @@ class SignalBridge(QObject):
     show_window = Signal()
     notice = Signal(str, str)
     stale = Signal()
+    power_changed = Signal(object, object)
+    mux_finished = Signal()

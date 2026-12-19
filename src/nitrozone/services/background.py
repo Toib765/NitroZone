@@ -7,7 +7,7 @@ import time
 
 import nitroctl as n
 from nitrozone.modes import MODE_META
-from nitrozone.backends.windows.system import on_ac, kill_control_center, show_requested, CC_CHECK_SECS
+from nitrozone.backends.windows.system import on_ac, power_status, kill_control_center, show_requested, CC_CHECK_SECS
 from nitrozone.services.worker import on_worker
 from nitrozone.services.power import PowerSwitch
 
@@ -17,6 +17,8 @@ class _PollState:
         self.power = PowerSwitch(source)
         self.ac = self.tele = self.hidden = self.idle = self.guard = self.fn = self.probe = 0.0
         self.stale = False
+        self.battery = 0.0
+        self.last_power = None
 
 
 class BackgroundMixin:
@@ -45,6 +47,7 @@ class BackgroundMixin:
             stop_event=self.stop_evt,
             on_cooling=self._remember_cooling,
         ):
+            self._lid_failed = True
             print("Startup profile failed. Automatic actions paused.")
             self._notify()
             return
@@ -74,6 +77,8 @@ class BackgroundMixin:
         if not self.h or self.demo or self._startup_pending:
             return
         self.telemetry.invalidate()
+        if self.calibration_id:
+            self._end_test(restore=False)
         self._cancel_led_commit()
         n.cancel_fade()
         self._end_fade()
@@ -110,13 +115,21 @@ class BackgroundMixin:
         elif startup:
             self._startup(poll)
         else:
+            if self._restore_pending:
+                self._try_restore_test()
             if self._hardware_applied and self.store["settings"].get("reapply_on_wake", False):
                 self._reapply_after_wake()
             self._notify()
 
     @on_worker
     def sync_led_from_hw(self):
-        if not self.h or self._idle_dimmed or self._led().get("fx_mode", "off") != "off":
+        if (
+            self.calibration_id
+            or self._restore_pending
+            or not self.h
+            or self._idle_dimmed
+            or self._led().get("fx_mode", "off") != "off"
+        ):
             return False
         if getattr(self, "_led_pending", False) or getattr(self, "_fading", False):
             return False
@@ -170,10 +183,12 @@ class BackgroundMixin:
             poll.tele = now + 2
             pt = {k: sample[k] for k in ("cpu", "gpu", "fan1", "fan2", "duty1", "duty2")}
             pt["suspect"] = list(sample.get("suspect", ()))
-            chart_pt = dict(pt)
+            chart_pt = dict(pt, timestamp=now)
             for key in pt["suspect"]:
                 chart_pt[key] = None
-            self.history = self.history[-29:] + [chart_pt]
+            if getattr(self, "demo", False) and not self.history:
+                self.history = self.h.history(now)
+            self.history = [p for p in self.history[-29:] if now - p["timestamp"] < 60] + [chart_pt]
             self.bridge.telemetry_ready.emit(pt, list(self.history))
             self._sync_mode(sample["hw_mode"])
             self.sync_led_from_hw()
@@ -208,6 +223,12 @@ class BackgroundMixin:
             return
         now = time.monotonic()
         demo = getattr(self, "demo", False)
+        if self.window_visible and now >= poll.battery and hasattr(self, "worker"):
+            poll.battery = now + 5
+            status = (True, 78) if demo else power_status()
+            if status != poll.last_power:
+                self.bridge.power_changed.emit(*status)
+                poll.last_power = status
         if not demo and show_requested():
             self.bridge.show_window.emit()
         if not self.h:
@@ -216,6 +237,9 @@ class BackgroundMixin:
             self._probe(poll, now)
             return
         self._sample(poll, now)
+        if self.calibration_id and not self.h.ready:
+            self._end_test(restore=False)
+            return
         if not self.window_visible and now >= poll.hidden:
             poll.hidden = now + 5
             if not self.h.ready:
@@ -229,21 +253,29 @@ class BackgroundMixin:
                     pass
         if not self.h.ready or not self._hardware_applied:
             return
+        if self._restore_pending:
+            self._try_restore_test()
+            self._notify()
+            return
         cfg = self.store["settings"]
         if now >= poll.ac:
             poll.ac = now + 3
-            if cfg.get("auto_power") or self.fx:
+            if cfg.get("auto_power") or self.fx or self._lid_queued:
                 source = self._source()
+                self._lid_battery = source is False
                 if self.fx:
                     self.fx.on_battery = source is False
                 if cfg.get("auto_power"):
                     poll.power.observe(source, self._apply_source)
-        if now >= poll.idle:
+        if not self.calibration_id and now >= poll.idle:
             poll.idle = now + 1
             self._idle()
-        if self.fx and self.fx.mode != "off" and now >= poll.fn:
+        if now >= poll.fn and not self.calibration_id:
             poll.fn = now + 0.5
-            self.fx.sync_keyboard()
+            if self.fx and self.fx.mode != "off":
+                self.fx.sync_keyboard()
+            elif self._lid_queued:
+                self.sync_led_from_hw()
         if not demo and hasattr(self, "worker") and now >= poll.guard:
             poll.guard = now + CC_CHECK_SECS
             if cfg.get("block_cc", False):

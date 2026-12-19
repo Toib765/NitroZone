@@ -5,8 +5,6 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from nitrozone.ui import components as w
 
-from nitrozone.version import VERSION
-
 
 class TrayMixin:
     def _build_tray(self):
@@ -27,6 +25,7 @@ class TrayMixin:
         ls = c._ls()
         led = c._led()
         sig = (
+            self.writable,
             tuple(c.store["profile_order"]),
             c.store.get("active_profile"),
             tuple(c.store["rgb_preset_order"]),
@@ -42,6 +41,8 @@ class TrayMixin:
             return
         self._tray_sig = sig
         m = self.tray_menu
+        for group in m.findChildren(QActionGroup):
+            group.deleteLater()
         m.clear()
 
         act_open = QAction("Open NitroZone", m)
@@ -51,6 +52,7 @@ class TrayMixin:
         act_open.triggered.connect(self.bring_to_front)
         m.addAction(act_open)
 
+        start = len(m.actions())
         pm = m.addMenu("Global Profiles")
         pg = QActionGroup(pm)
         for nm in c.store["profile_order"]:
@@ -121,7 +123,9 @@ class TrayMixin:
         ch_st, ch_sp = c.preferred_charge_window()
         a_lim = QAction(f"Charge Limit ({ch_st}-{ch_sp}%)", m, checkable=True)
         a_lim.setChecked(ch_w == "limit")
-        a_lim.triggered.connect(lambda _=False, st=ch_st, sp=ch_sp: self.request(self.core.set_charge, "limit", st, sp))
+        a_lim.triggered.connect(
+            lambda _=False, st=ch_st, sp=ch_sp: self.request(self.core.set_charge, "limit", st, sp)
+        )
         a_full = QAction("Full Charge (100%)", m, checkable=True)
         a_full.setChecked(ch_w == "full")
         a_full.triggered.connect(lambda: self.request(self.core.set_charge, "full"))
@@ -131,6 +135,8 @@ class TrayMixin:
         m.addAction(a_full)
 
         m.addSeparator()
+        for item in m.actions()[start:]:
+            item.setEnabled(self.writable)
         a_quit = QAction("Quit", m)
         a_quit.triggered.connect(self.quit_app)
         m.addAction(a_quit)
@@ -138,7 +144,7 @@ class TrayMixin:
         mode = ls.get("mode", "ent")
         if mode != self._last_tray_mode:
             self._last_tray_mode = mode
-            ic = w.make_tray_icon(mode)
-            self.tray.setIcon(ic)
-            self.setWindowIcon(ic)
-            self.tray.setToolTip(f"NitroZone v{VERSION} ({mode.title()})" + (" • DEMO" if self.core.demo else ""))
+            icon = w.make_tray_icon(mode)
+            self.tray.setIcon(icon)
+            self.setWindowIcon(icon)
+            self.tray.setToolTip(f"NitroZone ({mode.title()})" + (" • DEMO" if self.core.demo else ""))

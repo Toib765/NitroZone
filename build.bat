@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==== NitroZone v2.1.0 (PySide6): build ====
+echo ==== NitroZone v3.1.0 (PySide6): build ====
 echo Installing/verifying dependencies...
 python -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 (
@@ -15,6 +15,13 @@ echo Running device-free tests...
 python -m unittest discover -s tests -b
 if errorlevel 1 (
     echo Tests failed. Build stopped.
+    pause
+    exit /b 1
+)
+
+python scripts\check_demo.py
+if errorlevel 1 (
+    echo Qt UI check failed. Build stopped.
     pause
     exit /b 1
 )

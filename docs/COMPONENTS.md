@@ -5,7 +5,7 @@ Start with `src/nitro_tray.py`. The paths below are relative to `src/nitrozone/`
 | Component | Files | Responsibility |
 | --- | --- | --- |
 | Application | `core/controller.py`, `core/view.py` | Create the selected device, own the session and publish detached UI state. |
-| Device actions | `core/devices.py` | Power, fans, charging, MUX, refresh, keyboard, camera and app settings. |
+| Device actions | `core/devices.py`, `core/graphics.py` | Power, fans, charging, MUX, refresh, keyboard, camera and app settings. |
 | Profiles | `core/profiles.py`, `storage/state.py` | Apply and edit profiles, validate settings, create a backup and atomically replace state. |
 | Lighting | `core/lighting.py` | Coordinate LED edits, presets, dimming and Live FX. |
 | Device queue | `services/worker.py` | Serialize tasks, replace stale keyed work, deliver the latest frame and cancel pending writes on exit. |
@@ -14,10 +14,22 @@ Start with `src/nitro_tray.py`. The paths below are relative to `src/nitrozone/`
 | Windows transport | `backends/windows/compat.py`, `protocol.py` | Restrict device access, resolve the DLL, encode packets and check return codes. |
 | Hardware commands | `backends/windows/cooling.py`, `hardware.py`, `fade.py` | Fan transactions, profile writes, charge controls, device switches and timed lighting frames. |
 | Windows features | `backends/windows/display.py`, `keyboard.py`, `startup.py`, `system.py`, `toast.py` | Platform-specific display, input, login, process management and notification code. |
-| Simulation | `backends/demo.py` | In-memory device and changing synthetic sensor readings. |
+| Simulation | `backends/demo.py`, `core/controller.py` | In-memory device, synthetic sensor readings and demo-only Nitro Wave preset. |
 | Effects | `effects/engine.py`, `audio.py`, `colors.py` | Generate animation frames, WASAPI audio effects and color conversions. |
-| Qt interface | `ui/window.py`, `ui/pages/`, `ui/actions.py`, `ui/refresh.py`, `ui/tray.py` | Window shell, pages, interactions, UI updates and tray menu. |
-| Styling | `ui/stylesheet.py`, `ui/theme.py`, `ui/components/` | QSS, shared colors, tray icons, color picker, keyboard zone tiles, switches and charts. |
+| Qt shell | `ui/window.py`, `ui/actions.py`, `ui/refresh.py`, `ui/tray.py` | Sidebar, activity log, window events, connection state, demo views and tray. |
+| Overview | `ui/pages/overview.py`, `ui/components/telemetry.py` | Profiles, cooling and per-device temperature and fan history. |
+| Lighting page | `ui/pages/lighting.py`, `ui/components/color_studio.py` | Choose presets, drive the preview, edit colors and switch effects. |
+| AN516-74G1 layout | `models/an516_74g1.py`, `ui/components/keymap.py` | Key order, legends, starting zones, test colors and map validation. Change the map version if the order changes. |
+| Calibration | `ui/pages/calibration.py`, `ui/components/zone_editor.py`, `core/calibration.py` | Edit the draft, send temporary zone patterns, restore lighting and commit the reviewed map. |
+| Lid effects | `effects/lid.py`, `core/lid.py`, `effects/engine.py` | Compose the fifth color on existing Live FX frames. For Static, run one bounded timer on the hardware worker. |
+| Keyboard rendering | `ui/components/keyboard.py`, `ui/components/key_legends.py`, `ui/components/key_symbols.py` | Shared hit targets and drawing geometry, cached key legends, vector symbols and the square lid. |
+| Lighting sliders | `ui/components/stepped_slider.py`, `ui/components/brightness.py`, `ui/effect_controls.py` | Dot and label positions, pointer input, brightness levels and control availability. |
+| Battery page | `ui/pages/battery.py` | Windows AC state and battery percentage, manual thresholds and AC automation. |
+| System page | `ui/pages/system.py` | GPU transition confirmation, pending state, refresh rates, input and startup. |
+| App icon and lid | `ui/brand.py` | Shared upright emblem for the header, lid and executable. The classic tray N uses `ui/icons.py` and `ui/theme.py`. Run `python scripts\make_icon.py` from the project root after changing it to refresh `assets/nitro.ico` for Windows builds. |
+| Styling | `ui/stylesheet.py`, `ui/theme.py`, `ui/icons.py`, `ui/components/layout.py`, `ui/components/responsive.py`, `ui/components/controls.py` | Shared QSS, vector artwork, layout helpers, choices and toggles. |
+
+Each page builds its own widgets and renders values from a detached controller snapshot. An explicit selection activates a dropdown. Rendering a snapshot cannot trigger a selection command. The shared GPU transition check in `core/graphics.py` is used on both sides of the queue. All hardware writes still go through the worker.
 
 ## Adding a device action
 

@@ -6,7 +6,6 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -16,8 +15,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-from nitrozone.ui.theme import SWATCHES
 
 
 class _SVSquare(QWidget):
@@ -165,7 +162,7 @@ class ColorStudio(QWidget):
         hex_lbl = QLabel("HEX")
         hex_lbl.setObjectName("muted")
         self.hex_edit = QLineEdit("#00d4ff")
-        self.hex_edit.setFixedWidth(84)
+        self.hex_edit.setFixedWidth(96)
         self.hex_edit.setStyleSheet("font-family: Consolas, monospace; font-weight: 700;")
         self.hex_edit.returnPressed.connect(self._apply_hex)
         btn_set = QPushButton("Set")
@@ -188,11 +185,12 @@ class ColorStudio(QWidget):
             lbl.setFixedWidth(14)
             lbl.setStyleSheet(f"color: {col}; font-weight: 800; font-size: 11px;")
             sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setAccessibleName(tint)
             sl.setRange(0, 255)
             sl.setProperty("tint", tint)
             sp = QSpinBox()
             sp.setRange(0, 255)
-            sp.setFixedWidth(54)
+            sp.setFixedWidth(62)
             sl.valueChanged.connect(lambda val, c=ch: self._on_rgb_change(c, val))
             sp.valueChanged.connect(lambda val, c=ch: self._on_rgb_change(c, val))
             self._sliders[ch] = sl
@@ -202,21 +200,6 @@ class ColorStudio(QWidget):
             row.addWidget(sp)
             right.addLayout(row)
 
-        # Quick Swatches
-        sw_grid = QGridLayout()
-        sw_grid.setSpacing(6)
-        for idx, (name, hx) in enumerate(SWATCHES):
-            b = QPushButton()
-            b.setFixedHeight(22)
-            b.setToolTip(name)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                f"QPushButton {{ background-color: {hx}; border: 1px solid rgba(255,255,255,45); border-radius: 6px; }}"
-                f"QPushButton:hover {{ border: 2px solid #ffffff; }}"
-            )
-            b.clicked.connect(lambda _=False, c=hx: self.set_hex(c, notify=True, smooth=True))
-            sw_grid.addWidget(b, idx // 5, idx % 5)
-        right.addLayout(sw_grid)
         right.addStretch(1)
         root.addLayout(right, 1)
 
@@ -224,7 +207,7 @@ class ColorStudio(QWidget):
 
     def _current_rgb(self):
         r, g, b = colorsys.hsv_to_rgb(self.h % 1.0, self.s, self.v)
-        return int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
+        return round(r * 255), round(g * 255), round(b * 255)
 
     def current_hex(self):
         r, g, b = self._current_rgb()

@@ -1,16 +1,39 @@
-"""Creates assets/nitro.ico (same lightning icon as the tray). Already included - only needed if you change the design."""
-import os
-from PIL import Image, ImageDraw
+"""Render the Windows executable icon from the same artwork as the header."""
 
-def draw(size):
-    s = size / 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((4 * s, 4 * s, 60 * s, 60 * s), radius=12 * s, fill=(20, 20, 25), outline=(255, 0, 80), width=max(1, round(4 * s)))
-    d.polygon([(x * s, y * s) for x, y in [(36, 12), (20, 36), (32, 36), (26, 52), (44, 28), (32, 28)]], fill=(0, 240, 255))
-    return img
+from pathlib import Path
+import struct
+import sys
 
-here = os.path.dirname(os.path.abspath(__file__))
-out = os.path.join(here, "..", "assets", "nitro.ico")
-draw(256).save(out, format="ICO", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-print("written", os.path.abspath(out))
+from PySide6.QtCore import QBuffer, QIODevice
+from PySide6.QtWidgets import QApplication
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from nitrozone.ui.brand import ICON_SIZES, badge
+
+
+def png(size):
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not badge(size).save(buffer, "PNG"):
+        raise RuntimeError(f"Failed to render the {size}px icon")
+    return bytes(buffer.data())
+
+
+def main():
+    app = QApplication.instance() or QApplication([])
+    dest = ROOT / "assets" / "nitro.ico"
+    # ICO files hold one directory entry per resolution. A size byte of 0 denotes 256px.
+    images = {n: png(n) for n in ICON_SIZES}
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = len(header) + 16 * len(images)
+    for n, data in images.items():
+        header += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    dest.write_bytes(header + b"".join(images.values()))
+    print("Created", dest)
+    app.quit()
+
+
+if __name__ == "__main__":
+    main()

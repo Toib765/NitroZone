@@ -16,9 +16,12 @@ def temp_to_rgb(temp_c):
     return hsv_to_rgb(hue, 1.0, 1.0)
 
 
-def demo_frame(t, music):
+def demo_frame(t, music, sensitivity=1.5):
     """Generate color bars locally. Demo never samples audio or screen pixels."""
     import math
 
     speed = 1.8 if music else 0.35
-    return [hsv_to_rgb(t * 0.12 + index / 5, 0.9, 0.6 + 0.4 * math.sin(t * speed + index)) for index in range(5)]
+    gain = sensitivity / 1.5 if music else 1.0
+    return [
+        hsv_to_rgb(t * 0.12 + index / 5, 0.9, gain * (0.6 + 0.4 * math.sin(t * speed + index))) for index in range(5)
+    ]

@@ -47,6 +47,10 @@ class LogCapture:
             self._lines.clear()
             self._partial = ""
 
+    def getvalue(self):
+        # unittest's buffered runner inspects stdout while a controller is active.
+        return self.dump()
+
     def dump(self):
         with self._lock:
             return "".join(self._lines)

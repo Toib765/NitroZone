@@ -25,11 +25,13 @@ class ProfilesMixin:
         if self.fx:
             self.fx.set_mode("off")
         if not n.apply_snapshot(self.h, snap, wait=False, stop_event=self.stop_evt, on_cooling=self._remember_cooling):
+            self._lid_failed = True
             self.fx_status = "Profile failed. Live FX paused"
             self.toast.show(f"Profile failed: {name}", "Check device status", "#ff2a6d")
             self._notify()
             return
         self._hardware_applied = True
+        self._lid_failed = False
         self.store["active_profile"] = name
         self.store["last_state"] = snap
         self._last_led_sent = self._current_led_state()

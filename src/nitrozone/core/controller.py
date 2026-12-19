@@ -13,11 +13,13 @@ from nitrozone.services.background import BackgroundMixin
 from nitrozone.storage.state import load_with_backup
 from .devices import DeviceActions
 from .lighting import LightingMixin
+from .calibration import CalibrationMixin
+from .lid import LidMixin
 from .profiles import ProfilesMixin
 from .view import ViewState, charge_window
 
 
-class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
+class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, ProfilesMixin, BackgroundMixin):
     def __init__(self, dll_path, bridge, start_hidden=False, *, demo=False):
         self.demo = demo
         self.dll_path = dll_path
@@ -29,7 +31,7 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
         self.connection_error = ""
         self._hardware_applied = False
         self.fx = self.h = None
-        self.store = n.default_state() if demo else load_with_backup()
+        self.store = n.default_state() if demo else load_with_backup(version=VERSION)
         self.logger = LogCapture(bridge)
         self._stdout = sys.stdout
         sys.stdout = self.logger
@@ -59,6 +61,13 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
     def _open_device(self):
         if self.demo:
             self.h = DemoDevice()
+            # A four-color reference for comparing the AN516-74G1 preview
+            # against the physical deck. Only the in-memory demo gets this preset.
+            self.store["rgb_presets"]["Nitro Wave"] = n.default_led(
+                zones=["0ef6a1", "159bff", "ffbaaa", "ff4cd7"], logo="00d4ff", effect="wave", speed=2
+            )
+            self.store["rgb_preset_order"].append("Nitro Wave")
+            self.device_labels = ("Acer Nitro  AN516-74G1", "Core i5-14450HX", "GeForce RTX 5050")
             self.store["settings"]["block_cc"] = False
             self.toast = DemoToast()
             self.kbd_mon = DemoKeyboard()
@@ -69,6 +78,9 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
             return
         from nitrozone.backends.windows.toast import ToastManager
 
+        from nitrozone.backends.windows.display import device_labels
+
+        self.device_labels = device_labels()
         self.toast = ToastManager()
         self.toast.enabled = bool(self.store["settings"].get("toast_osd", True))
         self.autostart_on = n.is_autostart_enabled()
@@ -89,6 +101,7 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
 
     def _notify(self):
         if hasattr(self, "worker"):
+            self._sync_lid_timer()
             self.view = ViewState(self)
         self.bridge.state_changed.emit()
 
@@ -98,6 +111,8 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
         def execute():
             if self.stop_evt.is_set():
                 return
+            if self.calibration_id and fn not in (self.test_zone, self.finish_calibration):
+                return False
             result = fn(*args, **kwargs)
             if isinstance(result, tuple) and not result[0] and result[1]:
                 self.bridge.notice.emit("NitroZone", result[1])
@@ -157,9 +172,17 @@ class NitroCore(DeviceActions, LightingMixin, ProfilesMixin, BackgroundMixin):
             self.h.reset_fx_cache()
         if self._led().get("fx_mode", "off") == "off":
             self._apply_hw_led(fade=True, update_appset=False)
+            self._sync_lid_timer()
 
     def _finish(self):
         n.cancel_fade()
+        try:
+            if self.calibration_id:
+                self.finish_calibration(self.calibration_id)
+            elif self._lid_queued and self.h and self.h.ready and not self._idle_dimmed:
+                self._restore_base_light()
+        except Exception as exc:
+            print("Could not restore lighting at exit", exc)
         if self.fx:
             self.fx.stop()
         try:

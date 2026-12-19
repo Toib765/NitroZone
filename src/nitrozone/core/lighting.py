@@ -1,6 +1,7 @@
 """NitroCore LightingMixin component."""
 
 from nitrozone.services.worker import on_worker
+from nitrozone.effects.lid import static_logo
 
 
 import nitroctl as n
@@ -23,6 +24,7 @@ class LightingMixin:
                 on_preview=self._on_fx_preview,
                 on_status=self._on_fx_status,
                 on_fn_sync=self._on_fx_fn_sync,
+                compose_frame=self._compose_live,
             )
             led = self._led()
             self.fx.brightness = int(led.get("brightness", 4))
@@ -35,7 +37,9 @@ class LightingMixin:
             return False
 
     def _on_fx_preview(self, z1, z2, z3, z4, logo):
-        if not self.window_visible or self._led().get("fx_mode", "off") == "off":
+        if self.fx and self.fx.mode != "off":
+            self._last_live_frame = (self.fx._generation, (z1, z2, z3, z4, logo))
+        if not self.window_visible or self.calibration_id:
             return
         cols = [f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}" for c in (z1, z2, z3, z4, logo)]
         self.bridge.fx_preview.emit(cols)
@@ -75,7 +79,7 @@ class LightingMixin:
         led = self._led()
         lvl = int(led.get("brightness", 4)) if led.get("on", True) else 0
         zones = [c.lstrip("#") for c in led["zones"]]
-        logo = led["logo"].lstrip("#")
+        logo = static_logo(led).lstrip("#")
         eff = led.get("effect", "static")
         sp = int(led.get("speed", 3))
         wb = bool(led.get("white_balance", True))
@@ -102,16 +106,21 @@ class LightingMixin:
             )
         else:
             if not n.send_led(self.h, eff, sp, lvl, zones, logo, white_balance=wb, update_appset=update_appset):
+                self._lid_failed = True
                 self.fx_status = "Lighting write failed / possibly partial"
                 return False
 
+        self._lid_failed = False
         self._last_led_sent = {"zones": list(zones), "logo": logo, "level": lvl}
         self.fx_status = "LEDs Off" if lvl == 0 else f"Hardware: {eff.title()}"
 
     def _end_fade(self):
         self._fading = False
+        if hasattr(self, "worker"):
+            self._sync_lid_timer()
 
     def _fade_error(self):
+        self._lid_failed = True
         self._end_fade()
         self.fx_status = "Lighting write failed"
         self._notify()
@@ -123,10 +132,21 @@ class LightingMixin:
             self.fx.idle_dimmed = False
 
     @on_worker
-    def set_led_colors(self, zones, logo, smooth=False):
+    def set_led_colors(self, zones, logo, smooth=False, lid_only=False):
         self._reset_idle_for_manual_led()
         led = self._led()
         was_on = led.get("on", True)
+        if lid_only:
+            if led.get("lid_mode") in ("off", "spectrum") or (
+                led["fx_mode"] != "off" and led.get("lid_mode", "follow") == "follow"
+            ):
+                led["lid_mode"] = "solid"
+            if led["fx_mode"] != "off" and was_on:
+                led["logo"] = logo.lstrip("#").lower()
+                self.schedule_save()
+                self._notify()
+                return
+            zones = led["zones"]
         led["zones"] = [c.lstrip("#").lower() for c in zones]
         led["logo"] = logo.lstrip("#").lower()
         led["on"] = True

@@ -25,21 +25,37 @@ class DemoDevice(DryRun):
             out[:3] = self.charge
         return True, bytes(out)
 
-    def get_buffer(self, cmd):
-        if cmd != 12:
-            return -1, bytes(64)
-        secs = time.monotonic() - self._began
+    def _reading(self, secs):
         power = {4: 0, 3: 1, 2: 2}.get(self.read_appset(1, 1)[0], 1)
         cooling = {1: 5000, 6: 2700}.get(self.read_appset(4, 5)[0], 1500 + 350 * power)
         if self.read_appset(4, 9)[0]:
             cooling = 1100
+
+        def wave(t):
+            return math.sin(t / 5) * 3 + math.sin(t * 1.06) * 1.7 + math.sin(t * 1.87) * 1.5
+
+        return {
+            "cpu": round(44 + power * 7 + wave(secs)),
+            "gpu": round(39 + power * 6 + wave(secs / 1.1 + 4) * 0.8),
+            "fan1": round(cooling + 32 * wave(secs - 3)),
+            "fan2": round(cooling + 30 * wave(secs + 1)),
+        }
+
+    def history(self, now):
+        """Populate the first minute of the simulated session only."""
+        return [dict(self._reading(now - self._began + t), timestamp=now + t) for t in range(-58, 0, 2)]
+
+    def get_buffer(self, cmd):
+        if cmd != 12:
+            return -1, bytes(64)
+        sample = self._reading(time.monotonic() - self._began)
         data = bytearray(64)
-        for offset, duty, phase in ((2, 16, 0), (4, 19, 2)):
-            rpm = int(cooling + 90 * math.sin(phase + secs / 4))
+        for offset, duty, key in ((2, 16, "fan1"), (4, 19, "fan2")):
+            rpm = sample[key]
             data[offset : offset + 2] = round(2156220 / rpm).to_bytes(2, "big")
             data[duty] = min(255, round(255 * rpm / 5300))
-        data[18] = round(44 + power * 7 + 4 * math.sin(secs / 5))
-        data[21] = round(39 + power * 6 + 3 * math.sin(secs / 7))
+        data[18] = sample["cpu"]
+        data[21] = sample["gpu"]
         data[25] = 1
         return 12, bytes(data)
 

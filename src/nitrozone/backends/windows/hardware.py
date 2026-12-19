@@ -16,6 +16,7 @@ from .protocol import (
 )
 from .cooling import set_mode, set_fan as set_fan, apply_fan
 from .fade import start_fade
+from nitrozone.effects.lid import static_logo
 from .sensors import status as status
 
 _fade_lock = threading.Lock()
@@ -256,7 +257,7 @@ def apply_snapshot(h, snap, wait=True, skip_mode=False, stop_event=None, on_cool
                 led.get("speed", 3),
                 lvl,
                 led.get("zones", ["ffffff"] * 4),
-                led.get("logo", "00d4ff"),
+                static_logo(led),
                 white_balance=bool(led.get("white_balance", True)),
             ):
                 return False

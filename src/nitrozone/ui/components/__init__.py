@@ -1,22 +1,16 @@
-"""Public widget facade; individual implementations live in focused modules."""
+"""Widget exports used by the app and launcher."""
 
-from nitrozone.ui.theme import MODE_META, SWATCHES, DARK_QSS, set_accent, apply_dark_titlebar, make_tray_icon, make_card
-from nitrozone.ui.components.controls import ToggleSwitch, SparklineChart, NoWheelFilter, install_no_wheel
-from .zone_tile import ZoneTile
+from nitrozone.ui.theme import DARK_QSS, apply_dark_titlebar, make_tray_icon, set_accent
+
 from .color_studio import ColorStudio
+from .controls import ToggleSwitch, install_no_wheel
 
 __all__ = [
-    "MODE_META",
-    "SWATCHES",
     "DARK_QSS",
-    "set_accent",
-    "apply_dark_titlebar",
-    "make_tray_icon",
-    "make_card",
-    "ToggleSwitch",
-    "SparklineChart",
-    "NoWheelFilter",
-    "install_no_wheel",
-    "ZoneTile",
     "ColorStudio",
+    "ToggleSwitch",
+    "apply_dark_titlebar",
+    "install_no_wheel",
+    "make_tray_icon",
+    "set_accent",
 ]

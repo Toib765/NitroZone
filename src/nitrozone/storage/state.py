@@ -4,6 +4,8 @@ import os
 import json
 import threading
 import tempfile
+from nitrozone.models.an516_74g1 import MAP_KEY, valid_mapping
+from nitrozone.effects.lid import LID_MODES
 from nitrozone.backends.windows.protocol import ALL_MODES, VALID_FANS, POWER_ID, EFFECTS, VALID_FX, FX_ALIASES
 
 # ---------------------------------------------------------------- State, Profiles & RGB Presets
@@ -23,6 +25,8 @@ def default_led(
     sens=1.5,
     fx_fps=10,
     smooth_fade=True,
+    lid_mode="follow",
+    lid_speed=2,
 ):
     return {
         "on": bool(on),
@@ -32,6 +36,8 @@ def default_led(
         "brightness": int(brightness),
         "zones": list(zones or ["ffffff", "ffffff", "ffffff", "ffffff"]),
         "logo": logo,
+        "lid_mode": lid_mode,
+        "lid_speed": int(lid_speed),
         "white_balance": bool(wb),
         "sens": float(sens),
         "fx_fps": int(fx_fps),
@@ -126,6 +132,7 @@ def _sanitize_led(led, fallback=None):
         zones = [_clean_hex(zones_in[i] if i < len(zones_in) else None, fb_zones[i]) for i in range(4)]
     else:
         zones = list(fb_zones)
+    lid = led.get("lid_mode")
     eff = led.get("effect")
     eff = eff if eff in EFFECTS else fb["effect"]
     fx_raw = FX_ALIASES.get(led.get("fx_mode"), led.get("fx_mode"))
@@ -137,6 +144,8 @@ def _sanitize_led(led, fallback=None):
         "speed": _clamp_int(led.get("speed"), 1, 4, fb["speed"]),
         "brightness": _clamp_int(led.get("brightness"), 0, 4, fb["brightness"]),
         "zones": zones,
+        "lid_mode": lid if isinstance(lid, str) and lid in LID_MODES else "follow",
+        "lid_speed": _clamp_int(led.get("lid_speed"), 1, 4, 2),
         "logo": _clean_hex(led.get("logo"), fb["logo"]),
         "white_balance": bool(led.get("white_balance", fb["white_balance"])),
         "sens": _clamp_float(led.get("sens"), 0.5, 3.5, fb["sens"]),
@@ -177,6 +186,8 @@ def load_state(path=None):
                 # Carry forward extension preferences without skipping validation
                 # of any key that can drive a device action.
                 cfg.update({k: v for k, v in s_in.items() if k not in cfg and k != "idle_dim_mins"})
+                if not valid_mapping(cfg.get(MAP_KEY)):
+                    cfg.pop(MAP_KEY, None)
                 for bk in ("block_cc", "reapply_on_wake", "auto_power", "boot_led", "toast_osd"):
                     if bk in s_in:
                         cfg[bk] = bool(s_in[bk])
@@ -260,13 +271,13 @@ def save_state(st, path=None):
                 os.unlink(tmp)
 
 
-def load_with_backup(path=None):
+def load_with_backup(path=None, *, version="2.1.0"):
     """Keep a byte-for-byte pre-upgrade copy. Never replace an existing backup."""
     from pathlib import Path
 
     original = Path(path or STATE_PATH)
     if original.is_file():
-        backup = original.with_name("state.before-2.1.0.json")
+        backup = original.with_name(f"state.before-{version}.json")
         if not backup.exists():
             raw = original.read_bytes()
             try:

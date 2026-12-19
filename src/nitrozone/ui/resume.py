@@ -1,6 +1,7 @@
 """Listen for Windows resume notifications even while the tray window is hidden."""
 
 from ctypes import wintypes
+
 from PySide6.QtCore import QAbstractNativeEventFilter
 
 WM_POWERBROADCAST = 0x0218

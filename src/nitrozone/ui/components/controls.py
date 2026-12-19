@@ -1,8 +1,17 @@
-"""Reusable toggles, telemetry graphs and input filters."""
+"""Reusable toggles and input filters."""
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QAbstractSpinBox, QCheckBox, QComboBox, QSizePolicy, QSlider, QWidget
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QAbstractSpinBox, QCheckBox, QComboBox, QSlider
 
 
 class ToggleSwitch(QCheckBox):
@@ -48,17 +57,22 @@ class ToggleSwitch(QCheckBox):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.45)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#5cdcfb"), 1))
+            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 10, 10)
         h = self.height()
         track_w, track_h = 34, 18
         y = (h - track_h) / 2.0
         track_rect = QRectF(1, y, track_w, track_h)
 
         if self.isChecked():
-            p.setBrush(QColor(0, 212, 255, 65))
-            p.setPen(QPen(QColor("#00d4ff"), 1.2))
-            thumb_col = QColor("#00d4ff")
+            p.setBrush(QColor(60, 204, 244, 55))
+            p.setPen(QPen(QColor("#5cdcfb"), 1.2))
+            thumb_col = QColor("#5cdcfb")
         else:
-            p.setBrush(QColor("#20283a"))
+            p.setBrush(QColor("#293341"))
             p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
             thumb_col = QColor("#94a3b8")
 
@@ -75,96 +89,6 @@ class ToggleSwitch(QCheckBox):
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 self.text(),
             )
-        p.end()
-
-
-class SparklineChart(QWidget):
-    """Smooth antialiased 60-second dual-series area chart."""
-
-    def __init__(self, series, min_y=0.0, max_y=100.0, parent=None):
-        super().__init__(parent)
-        self.series = series  # [(key, line_hex, fill_qcolor)]
-        self.min_y = float(min_y)
-        self.max_y = float(max_y)
-        self.history = []
-        self.setMinimumHeight(88)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-    def set_history(self, hist):
-        self.history = hist[-30:]
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = float(self.width()), float(self.height())
-        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-
-        p.setBrush(QColor("#0a0d14"))
-        p.setPen(QPen(QColor(255, 255, 255, 20), 1))
-        p.drawRoundedRect(rect, 10, 10)
-
-        # Clip inside rounded box
-        clip = QPainterPath()
-        clip.addRoundedRect(rect.adjusted(1, 1, -1, -1), 9, 9)
-        p.setClipPath(clip)
-
-        # Subtle horizontal grid lines
-        p.setPen(QPen(QColor(255, 255, 255, 16), 1))
-        for i in range(1, 4):
-            gy = h * i / 4.0
-            p.drawLine(QPointF(0, gy), QPointF(w, gy))
-
-        pts = self.history
-        if len(pts) < 2:
-            p.end()
-            return
-
-        pad_x, pad_y = 6.0, 9.0
-        step_x = (w - pad_x * 2.0) / 29.0
-        offset = 30 - len(pts)
-        span = max(1.0, self.max_y - self.min_y)
-
-        for key, line_hex, fill_col in self.series:
-            coords = []
-            for idx, item in enumerate(pts):
-                v = item.get(key)
-                if v is None:
-                    continue
-                clamped = max(self.min_y, min(self.max_y, float(v)))
-                x = pad_x + (offset + idx) * step_x
-                y = h - pad_y - ((clamped - self.min_y) / span) * (h - pad_y * 2.0)
-                coords.append(QPointF(x, y))
-            if len(coords) < 2:
-                continue
-
-            # Gradient area fill
-            area = QPainterPath()
-            area.moveTo(coords[0].x(), h)
-            for pt in coords:
-                area.lineTo(pt)
-            area.lineTo(coords[-1].x(), h)
-            area.closeSubpath()
-
-            grad = QLinearGradient(0, 0, 0, h)
-            grad.setColorAt(0.0, fill_col)
-            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(grad))
-            p.drawPath(area)
-
-            # Crisp top stroke
-            line_path = QPainterPath()
-            line_path.moveTo(coords[0])
-            for pt in coords[1:]:
-                line_path.lineTo(pt)
-            pen = QPen(QColor(line_hex), 2.1)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(pen)
-            p.drawPath(line_path)
-
         p.end()
 
 
