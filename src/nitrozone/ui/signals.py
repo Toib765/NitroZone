@@ -13,3 +13,4 @@ class SignalBridge(QObject):
     power_changed = Signal(object, object)
     battery_ready = Signal(object)
     mux_finished = Signal()
+    update_ready = Signal(str, bool)

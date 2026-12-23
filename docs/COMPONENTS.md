@@ -36,6 +36,18 @@ Start with `src/nitro_tray.py`. The paths below are relative to `src/nitrozone/`
 
 Each page builds its own widgets and renders values from a detached controller snapshot. An explicit selection activates a dropdown. Rendering a snapshot cannot trigger a selection command. The shared GPU transition check in `core/graphics.py` is used on both sides of the queue. All hardware writes still go through the worker.
 
+## Windows packaging and maintenance
+
+| Component | Files | Responsibility |
+| --- | --- | --- |
+| Packaging | scripts/build_windows.py, scripts/collect_notices.py | Cache build dependencies, package the application, collect notices and inspect the payload. |
+| Installer | installer/NitroZone.iss | Fixed install path, shortcuts, legacy migration, upgrade and uninstall prompts. |
+| User data | storage/state.py, storage/lifecycle.py, storage/legacy.py | Upgrade backups, opt-in record and selective cleanup. |
+| Windows integration | backends/windows/maintenance.py, backends/windows/startup.py | Verify the desktop account and manage the installed sign-in task. |
+| First launch and updates | ui/first_run.py, services/updates.py, ui/pages/system.py | Confirm hardware access and check for stable releases on request. |
+| Local checks | scripts/check_cleanup.py, scripts/measure_demo.py | Read uninstall leftovers or time a simulated session. |
+| Windows release checks | scripts/test_installer.py, .github/workflows/release.yml | Exercise real Setup in a disposable job and optionally prepare a GitHub draft. |
+
 ## Adding a device action
 
 1. Keep hardware logic in the backend. Extend the simulated device and write a failure case.

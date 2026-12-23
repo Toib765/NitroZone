@@ -1,0 +1,41 @@
+name: Report a problem
+description: Help reproduce a Windows installer, dashboard or hardware problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Leave out serial numbers, Windows account names, profile files and personal paths. Never upload Acer DLLs or full diagnostic dumps.
+  - type: input
+    id: version
+    attributes:
+      label: NitroZone version
+      description: Use the version in the top bar or the installer filename.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did this happen?
+      options:
+        - Setup or update
+        - Uninstall
+        - Demo
+        - Hardware controls
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version and laptop model
+      placeholder: Windows 11, Acer Nitro AN516-74G1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do, what did you expect and what happened?
+      description: Include the exact error text. For a cooling issue, include the mode, fan setting and Diagnostics status if available. Avoid repeating an unsafe action.
+    validations:
+      required: true

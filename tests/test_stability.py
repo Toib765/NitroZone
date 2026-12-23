@@ -180,3 +180,64 @@ class Polling(ControllerCase):
             c.worker.call(c._tick, poll)
             self.assertEqual(sensor.call_count, 2)
         c.bridge.telemetry_ready.emit.assert_called_once()
+
+    def test_supervisor_runs_twice_a_second_without_changing_sensor_cadence(self):
+        c = self.c
+        clock = SimpleNamespace(monotonic=Mock(return_value=100.0))
+        for visible, temps, expected in ((True, False, 30), (False, False, 12), (False, True, 60)):
+            with self.subTest(visible=visible, temps=temps):
+                c.history = []
+                c.window_visible = visible
+                c.telemetry = Telemetry(lambda: n.status(c.h), clock=clock.monotonic)
+                clock.monotonic.return_value = 100.0
+
+                def wait(seconds):
+                    clock.monotonic.return_value += seconds
+                    return clock.monotonic.return_value >= 160
+
+                with (
+                    patch("nitrozone.services.background.time", clock),
+                    patch.object(c.stop_evt, "wait", side_effect=wait) as sleeps,
+                    patch.object(c, "fx", Mock(mode="temps") if temps else None),
+                    patch.object(c.h, "get_buffer", wraps=c.h.get_buffer) as sensor,
+                ):
+                    c._supervisor_loop()
+                    self.assertEqual(sleeps.call_count, 120)
+                    self.assertEqual(sensor.call_count, expected)
+                    self.assertEqual(len(c.history), 30 if visible else 0)
+
+    def test_lid_and_dashboard_share_one_keyboard_read_per_tick(self):
+        c = self.c
+        c._hardware_applied = True
+        for visible in (True, False):
+            c.window_visible = visible
+            poll = _PollState(True)
+            with patch.object(c, "_lid_queued", True), patch.object(c, "sync_led_from_hw") as read:
+                c.worker.call(c._tick, poll)
+                read.assert_called_once_with()
+
+    def test_fx_object_that_is_off_needs_no_power_query(self):
+        c = self.c
+        c._hardware_applied = True
+        c.store["settings"]["auto_power"] = False
+        with patch.object(c, "fx", Mock(mode="off")), patch.object(c, "_source") as read:
+            c.worker.call(c._tick, _PollState(True))
+            read.assert_not_called()
+
+    def test_hidden_preview_keeps_latest_live_frame_and_resumes_without_device_write(self):
+        c = self.c
+        c.preview_enabled = False
+        frame = [(5, 6, 7)] * 5
+        with (
+            patch.object(c, "fx", Mock(mode="temps", _generation=1, paused_by_fn=False)),
+            patch.object(c.h, "send_zones_fast") as send,
+        ):
+            c.worker.call(c._on_fx_preview, *frame)
+            c.bridge.fx_preview.emit.assert_not_called()
+            c.preview_enabled = True
+            c.worker.call(c.replay_preview)
+            c.bridge.fx_preview.emit.assert_called_once_with(["#050607"] * 5)
+            c.fx._generation += 1
+            c.worker.call(c.replay_preview)
+            c.bridge.fx_preview.emit.assert_called_once()
+            send.assert_not_called()

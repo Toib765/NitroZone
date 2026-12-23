@@ -1,0 +1,132 @@
+name: Windows installer
+
+on:
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+    inputs:
+      draft_version:
+        description: Leave blank to test. On main, type the exact version without v to save a draft.
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nitrozone-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-installer:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+      - name: Check source version and draft request
+        id: version
+        shell: pwsh
+        env:
+          REQUESTED: ${{ inputs.draft_version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          $v = python -I -c "import runpy; print(runpy.run_path('src/nitrozone/version.py')['VERSION'])"
+          if ($LASTEXITCODE -ne 0 -or $v -isnot [string] -or $v -cnotmatch '^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-rc\.[0-9]{1,5})?$') {
+            throw 'Expected X.Y.Z or X.Y.Z-rc.N in version.py'
+          }
+          if ($env:REQUESTED -and ($env:REQUESTED -cne $v -or $env:GITHUB_REF -cne "refs/heads/$env:DEFAULT_BRANCH")) {
+            throw "Drafts require the default branch and the exact source version ($v). Leave the field empty for testing."
+          }
+          "value=$v" >> $env:GITHUB_OUTPUT
+      - name: Install Inno Setup
+        run: choco install innosetup --version=6.7.1 --yes --no-progress
+      - name: Test and package
+        shell: cmd
+        run: call release.bat
+      - name: Measure source demo startup and idle resources
+        timeout-minutes: 2
+        run: .\.venv-nitro\Scripts\python.exe -I -B scripts/measure_demo.py
+      - name: Exercise real Setup and Uninstall on this disposable runner
+        run: python -I scripts/test_installer.py
+      - name: Keep the verified installer and SHA-256 for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: NitroZone-windows-x64
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: |
+            release/NitroZone-${{ steps.version.outputs.value }}-windows-x64-setup.exe
+            release/NitroZone-${{ steps.version.outputs.value }}-windows-x64-setup.exe.sha256
+
+  draft:
+    needs: test-installer
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Toib765/NitroZone' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      inputs.draft_version != '' && inputs.draft_version == needs.test-installer.outputs.version
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: NitroZone-windows-x64
+          path: release
+      - name: Verify files and save an unpublished draft
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.test-installer.outputs.version }}
+          REQUESTED: ${{ inputs.draft_version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(-rc\.[0-9]{1,5})?$ && "$VERSION" == "$REQUESTED" ]]
+          name="NitroZone-$VERSION-windows-x64-setup.exe"
+          [[ -s "$name" && -s "$name.sha256" ]]
+          sha256sum "$name" | cmp - "$name.sha256"
+          for tag in "v$VERSION" "$VERSION"; do
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+            if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+              echo "::error::Tag $tag already exists. Review that release before trying again."
+              exit 1
+            fi
+          done
+          flags=(--draft)
+          if [[ "$VERSION" == *-rc.* ]]; then
+            flags+=(--prerelease --latest=false)
+            echo '**Release candidate for testing.** Back up your profiles before upgrading.' > notes.md
+          else
+            echo '**Windows x64 for Acer Nitro AN516-74G1**' > notes.md
+          fi
+          cat >> notes.md <<NOTES
+
+          Download **$name** under Assets. This unsigned installer includes the app and its Python runtime.
+          Keep Acer Control Center and its DCHU driver installed. Other models are unsupported.
+
+          Quit NitroZone from the tray before upgrading. Run Setup over the previous installation to keep your profiles.
+          On first launch, choose **Try demo** to explore the controls with sample readings.
+          Uninstall from Windows Installed apps. Choose **Keep profiles** to reuse your settings on a later install.
+
+          SHA-256 of the installer
+
+              $(sha256sum "$name" | cut -d' ' -f1)
+          NOTES
+          gh release create "v$VERSION" "$name" "$name.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "NitroZone $VERSION" "${flags[@]}" --notes-file notes.md

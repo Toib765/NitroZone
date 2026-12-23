@@ -30,12 +30,13 @@ class NitroCore(
         self.bridge = bridge
         self.start_hidden = start_hidden
         self.window_visible = not start_hidden
+        self.preview_enabled = True  # Qt narrows this to the Lighting page.
         self.quitting = self._stopped = False
         self.stop_evt = threading.Event()
         self.connection_error = ""
         self._hardware_applied = False
         self.fx = self.h = None
-        self.store = n.default_state() if demo else load_with_backup(version=VERSION)
+        self.store = n.default_state() if demo else load_with_backup(version=VERSION, strict=True)
         self.logger = LogCapture(bridge)
         self._stdout = sys.stdout
         sys.stdout = self.logger

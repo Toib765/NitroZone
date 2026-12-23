@@ -1,4 +1,3 @@
 @echo off
-setlocal
-cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""%~dp0scripts\uninstall.ps1""'"
+echo Select NitroZone in Installed apps, then choose Uninstall.
+start "" ms-settings:appsfeatures

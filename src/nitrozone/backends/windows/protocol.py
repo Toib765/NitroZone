@@ -71,19 +71,25 @@ def resource_dir():
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 
+def program_files(*, x86=False):
+    """Use Windows known folders, never an environment-provided DLL path."""
+    folder = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x2A if x86 else 0x26, None, 0, folder):
+        raise OSError("Windows could not locate Program Files.")
+    return folder.value
+
+
 def find_dll():
-    for base in (app_dir(), resource_dir()):
-        p = os.path.join(base, "InsydeDCHU.dll")
-        if os.path.exists(p):
-            return p
-    for p in (
-        r"C:\Program Files\NitroZone\InsydeDCHU.dll",
-        r"C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll",
-        r"C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll",
-    ):
-        if os.path.exists(p):
-            return p
-    return os.path.join(app_dir(), "InsydeDCHU.dll")
+    from pathlib import Path
+
+    from nitrozone.storage.lifecycle import linked
+
+    root = Path(program_files(x86=True)) / "ControlCenter"
+    for parent in (root / "DCHU", root):
+        dll = parent / "InsydeDCHU.dll"
+        if dll.is_file() and not any(linked(p) for p in (root, parent, dll)):
+            return str(dll)
+    return None
 
 
 def fan_table(mode):
@@ -158,6 +164,8 @@ class Dchu:
         self.identity = require_supported_hardware()
         if struct.calcsize("P") != 8:
             raise RuntimeError("Need 64-bit Python / x64 build (InsydeDCHU.dll is x64)")
+        if not path:
+            raise RuntimeError("Install the matching Acer Control Center and DCHU driver first.")
         path = os.path.abspath(path)
         if not os.path.isfile(path):
             raise RuntimeError(f"DLL not found: {path}")

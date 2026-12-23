@@ -38,10 +38,17 @@ class LightingMixin(LightCommitMixin):
     def _on_fx_preview(self, z1, z2, z3, z4, logo):
         if self.fx and self.fx.mode != "off":
             self._last_live_frame = (self.fx._generation, (z1, z2, z3, z4, logo))
-        if not self.window_visible or self.calibration_id:
+        if not self.window_visible or not self.preview_enabled or self.calibration_id:
             return
         cols = [f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}" for c in (z1, z2, z3, z4, logo)]
         self.bridge.fx_preview.emit(cols)
+
+    def replay_preview(self):
+        """A steady live effect can go many frames without a new device write."""
+        frame = self._last_live_frame
+        if frame and self.fx and self.fx.mode != "off" and frame[0] == self.fx._generation:
+            if not self._idle_dimmed and self._led()["on"] and not self.fx.paused_by_fn:
+                self._on_fx_preview(*frame[1])
 
     def _on_fx_status(self, txt):
         if not self.worker.owns_thread():

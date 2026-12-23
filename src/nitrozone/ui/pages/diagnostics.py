@@ -23,8 +23,8 @@ def _collect_battery(bridge):
 def metric(title):
     column = QVBoxLayout()
     column.setSpacing(4)
-    column.addWidget(label(title, "small"))
-    value = label("—", "status")
+    column.addWidget(label(title, "small", wrap=True))
+    value = label("—", "status", wrap=True)
     column.addWidget(value)
     return column, value
 

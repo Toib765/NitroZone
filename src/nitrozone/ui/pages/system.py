@@ -1,6 +1,12 @@
 """Display, GPU routing, hardware switches and application behavior."""
 
+from functools import partial
+
+from PySide6.QtCore import QThreadPool, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout
+
+from nitrozone.services import updates
 
 from nitrozone.core.graphics import GPU_NAMES, switch_target
 
@@ -18,12 +24,23 @@ from ..components.layout import (
 )
 
 
+def _check_update(bridge):
+    try:
+        result = updates.check_latest()
+    except Exception:
+        result = ("Update check failed. Try again later.", False)
+    bridge.update_ready.emit(*result)
+
+
 class SystemMixin:
     def build_system(self):
         root, layout = page("System", "Graphics, device switches and startup")
         self.system_note = label("", "note", wrap=True)
         layout.addWidget(self.system_note)
-        self.backend_label = label()
+        # A release-candidate suffix is wider than a stable version. Let
+        # this secondary label wrap when the card has little space.
+        self.backend_label = label(wrap=True)
+        self.backend_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         device, body = card("This device", self.backend_label)
         _, cpu, gpu = self.core.device_labels
         body.addWidget(label(f"{cpu}   ·   {gpu}", wrap=True))
@@ -105,8 +122,35 @@ class SystemMixin:
         self.preferences["block_cc"].setToolTip("While active, NitroZone may close the Acer CC40.exe interface.")
         columns.addWidget(self.settings_panel, 1)
         layout.addLayout(columns)
+        self.bridge.update_ready.connect(self._update_checked, Qt.ConnectionType.QueuedConnection)
+        self.update_check = button("Check for updates", self._request_update)
+        update_panel, updates_layout = card("Updates", self.update_check)
+        self.update_status = label("Checks GitHub for stable releases only when you click. "
+                                   "You choose when to download and install.", "small", wrap=True)
+        self.open_update = button("Open GitHub release", self._open_release)
+        self.open_update.hide()
+        updates_layout.addWidget(self.update_status)
+        updates_layout.addWidget(self.open_update)
+        layout.addWidget(update_panel)
         layout.addStretch()
         return root
+
+    def _request_update(self):
+        if not self.update_check.isEnabled():
+            return
+        self.update_check.setEnabled(False)
+        self.open_update.hide()
+        self.update_status.setText("Checking GitHub…")
+        QThreadPool.globalInstance().start(partial(_check_update, self.bridge))
+
+    def _update_checked(self, message, newer):
+        self.update_status.setText(message)
+        self.open_update.setVisible(newer)
+        self.update_check.setEnabled(True)
+
+    def _open_release(self):
+        if not QDesktopServices.openUrl(QUrl(updates.RELEASES)):
+            self.update_status.setText(f"Open {updates.RELEASES} in your browser.")
 
     def change_input(self, key, checked):
         if key == "camera":

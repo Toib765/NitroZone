@@ -127,10 +127,28 @@ def check_brightness(win, wait_for):
         applied(target)
 
 
+def check_first_run_prompt():
+    from nitrozone.ui.first_run import prompt
+
+    # Exercise the real dialog and button roles without showing a modal window in CI.
+    for enabled, choice in ((False, "demo"), (True, "exit"), (True, "enable")):
+        def respond(box):
+            cancel = box.button(QMessageBox.StandardButton.Cancel)
+            assert box.defaultButton() == cancel and box.escapeButton() == cancel
+            buttons = {b.text(): b for b in box.buttons()}
+            assert ("Enable controls" in buttons) == enabled
+            button = {"demo": buttons["Try demo"], "exit": cancel, "enable": buttons.get("Enable controls")}[choice]
+            button.click()
+
+        with patch.object(QMessageBox, "exec", respond):
+            assert prompt("Read-only check", enabled) == choice
+
+
 def check():
     app = QApplication([])
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_QSS)
+    check_first_run_prompt()
     bridge = SignalBridge()
     errors = []
     messages = []
@@ -176,11 +194,27 @@ def check():
         core.start_background()
         wait_for(lambda: "RPM" in win.cpu.detail.text() and "RPM" in win.gpu.detail.text())
         assert win.windowTitle() == "NitroZone"
+        assert not core.preview_enabled
+        win.navigation[1].click()
+        assert core.preview_enabled
+        win.navigation[0].click()
+        assert not core.preview_enabled
         assert win.environment.currentText() == "Windows demo"
         assert "Sample data" in win.header_version.text()
         assert f"v{VERSION}" in win.header_version.text()
         assert win.thread() == QThread.currentThread()
         assert win.stack.count() == 5
+        win.navigation[3].click()
+        with patch("nitrozone.services.updates.check_latest", return_value=("Update available.", True)) as check:
+            win.update_check.click()
+            wait_for(lambda: win.open_update.isVisible() and win.update_check.isEnabled())
+            assert win.update_status.text() == "Update available."
+            check.assert_called_once()
+        with patch("nitrozone.services.updates.check_latest", return_value=("Offline.", False)):
+            win.update_check.click()
+            wait_for(lambda: win.update_status.text() == "Offline.")
+            assert not win.open_update.isVisible() and win.update_check.isEnabled()
+        win.navigation[0].click()
         win.showMinimized()
         wait_for(lambda: win.isMinimized() and not core.window_visible)
         win.showNormal()

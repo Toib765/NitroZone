@@ -178,13 +178,17 @@ def _sanitize_snapshot(snap, fallback=None):
     }
 
 
-def load_state(path=None):
+def load_state(path=None, *, strict=False):
     path = path or STATE_PATH
     st = default_state()
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
+            if strict:
+                from .lifecycle import check_profile
+
+                check_profile(saved)
             if not isinstance(saved, dict):
                 return st
 
@@ -221,6 +225,8 @@ def load_state(path=None):
             st["last_state"] = _sanitize_snapshot(saved.get("last_state"), st["last_state"])
 
             last = st["last_state"]
+            if strict and any(last[k] != saved["last_state"][k] for k in ("mode", "fan")):
+                raise ValueError("Unrecognized saved cooling settings.")
             if needs_review(last.get("mode"), last.get("fan")):
                 st["settings"]["auto_power"] = False
 
@@ -260,6 +266,8 @@ def load_state(path=None):
 
             return st
         except Exception as e:
+            if strict:
+                raise
             print("load_state error, using defaults:", e)
     return st
 
@@ -287,13 +295,21 @@ def save_state(st, path=None):
                 os.unlink(tmp)
 
 
-def load_with_backup(path=None, *, version="2.1.0"):
+def load_with_backup(path=None, *, version="2.1.0", strict=False):
     """Keep a byte-for-byte pre-upgrade copy. Never replace an existing backup."""
     from pathlib import Path
 
     original = Path(path or STATE_PATH)
+    if strict:
+        from .lifecycle import ensure_plain_folder, linked
+
+        ensure_plain_folder(original.parent)
+        if linked(original) or (original.exists() and not original.is_file()):
+            raise OSError("Invalid NitroZone profile path.")
     if original.is_file():
         backup = original.with_name(f"state.before-{version}.json")
+        if strict and linked(backup):
+            raise OSError("Invalid NitroZone backup path.")
         if not backup.exists():
             raw = original.read_bytes()
             try:
@@ -303,4 +319,4 @@ def load_with_backup(path=None, *, version="2.1.0"):
                     os.fsync(fp.fileno())
             except FileExistsError:
                 pass
-    return load_state(original)
+    return load_state(original, strict=strict)

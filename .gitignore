@@ -21,3 +21,20 @@ __pycache__/
 # Local diagnostic data
 nitro-*.json
 dchu_log_*.txt
+
+# Local release products
+.venv-nitro/
+release/
+*.exe
+*.patch
+
+# Local settings and Windows evidence
+profile.json
+state.json
+state.before-*.json
+hardware-opt-in-v1
+*.evtx
+*.dmp
+*.pfx
+*.key
+battery-report.*

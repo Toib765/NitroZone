@@ -96,6 +96,8 @@ class NitroWindow(
     def showEvent(self, event):
         super().showEvent(event)
         self.core.window_visible = not self.isMinimized()
+        if self.core.preview_enabled and self.core.window_visible:
+            self.core.post(self.core.replay_preview, key="preview")
         if not self._dark_bar_applied:
             self._dark_bar_applied = True
             w.apply_dark_titlebar(self)
@@ -245,7 +247,10 @@ class NitroWindow(
     def switch_tab(self, idx):
         if idx != 3 and self.confirming:
             self.cancel_switch()
+        self.core.preview_enabled = idx == 1
         self.stack.setCurrentIndex(idx)
+        if self.core.preview_enabled and self.core.window_visible:
+            self.core.post(self.core.replay_preview, key="preview")
         for i, control in enumerate(self.navigation):
             color = "#5cdcfb" if i == idx else "#a6b3c5"
             control.setIcon(icon(control.accessibleName(), color))

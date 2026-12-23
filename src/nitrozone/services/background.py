@@ -139,6 +139,12 @@ class BackgroundMixin(ResumeMixin):
             self._notify()
         return changed
 
+    def _read_led_once(self, poll, now):
+        # The dashboard and the animated lid can be due on the same tick.
+        if now >= poll.fn:
+            poll.fn = now + 0.5
+            self.sync_led_from_hw()
+
     def _sample(self, poll, now):
         temp_fx = self.fx and self.fx.mode == "temps" and not self._idle_dimmed
         if not self.window_visible and not temp_fx and now < poll.hidden:
@@ -170,7 +176,8 @@ class BackgroundMixin(ResumeMixin):
             self.history = [p for p in self.history[-29:] if now - p["timestamp"] < 60] + [chart_pt]
             self.bridge.telemetry_ready.emit(pt, list(self.history))
             self._sync_mode(sample["cooling"])
-            self.sync_led_from_hw()
+            if not self.fx or self.fx.mode == "off":
+                self._read_led_once(poll, now)
 
     def _idle(self):
         seconds = self.store["settings"].get("idle_dim_secs", 0)
@@ -228,8 +235,8 @@ class BackgroundMixin(ResumeMixin):
             return
         if not self.window_visible and now >= poll.hidden:
             poll.hidden = now + 5
-            if self.h.ready:
-                self.sync_led_from_hw()
+            if self.h.ready and (not self.fx or self.fx.mode == "off"):
+                self._read_led_once(poll, now)
         if not self.h.ready or not self._hardware_applied:
             return
         if self._restore_pending:
@@ -239,18 +246,18 @@ class BackgroundMixin(ResumeMixin):
         cfg = self.store["settings"]
         if now >= poll.ac:
             poll.ac = now + 3
-            if cfg.get("auto_power") or self.fx or self._lid_queued:
+            if cfg.get("auto_power") or (self.fx and self.fx.mode != "off") or self._lid_queued:
                 source = self._source()
                 self._observe_power(poll, source)
         if not self.calibration_id and now >= poll.idle:
             poll.idle = now + 1
             self._idle()
         if now >= poll.fn and not self.calibration_id:
-            poll.fn = now + 0.5
             if self.fx and self.fx.mode != "off":
+                poll.fn = now + 0.5
                 self.fx.sync_keyboard()
             elif self._lid_queued:
-                self.sync_led_from_hw()
+                self._read_led_once(poll, now)
         if not demo and hasattr(self, "worker") and now >= poll.guard:
             poll.guard = now + CC_CHECK_SECS
             # Acer must stay available to exit Turbo or resolve a conflict.
@@ -273,5 +280,7 @@ class BackgroundMixin(ResumeMixin):
                 return
             except Exception as exc:
                 print("Background update failed:", exc)
-            if self.stop_evt.wait(0.25):
+            # The fastest recurring check is Fn brightness at 500 ms. Live
+            # frames, delayed commits and direct user actions have their own queue.
+            if self.stop_evt.wait(0.5):
                 break

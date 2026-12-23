@@ -1,4 +1,4 @@
-# NitroZone 3.1.4 validation
+# NitroZone 3.1.5-rc.2 validation
 
 ## Device-free checks
 
@@ -6,6 +6,10 @@ Run `python -m unittest discover -s tests -b` and `python scripts/check_demo.py`
 
 | Test | Expected outcome |
 | --- | --- |
+| Upgrade or reinstall | Follow the [Windows checklist](WINDOWS-RC.md). Confirm retention of profile bytes and test the two uninstall options separately. |
+| Check for updates | Only offer a newer stable release with nonempty, uploaded Windows installer and SHA-256 assets. Handle timeouts and unavailable GitHub results. |
+| Switch away from Lighting | Stop UI preview events while retaining the last live frame for display and restoration. |
+| Poll with lid animation | At most one shared keyboard check on a dashboard tick. Check for 120 background ticks per simulated minute. |
 | Choose Performance twice with Maximum fans | Overview and tray preserve Maximum. No extra device or shared settings writes. |
 | Unplug or plug in during sleep | Two fresh matching source samples precede the new automatic rule. Skip the previous cooling profile. |
 | Source keeps changing during wake | After five inconclusive source samples, skip saved cooling. Wait for stable readings before switching. |
