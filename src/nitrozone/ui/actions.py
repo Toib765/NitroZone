@@ -1,5 +1,6 @@
 """NitroWindow WindowActionsMixin component."""
 
+from nitrozone.modes import POWER_LABELS
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
@@ -49,6 +50,24 @@ class WindowActionsMixin:
         )
         if res == QMessageBox.StandardButton.Yes:
             self.request(self.core.delete_rgb_preset)
+
+    def repair_turbo_dialog(self):
+        if not self.legacy_profiles:
+            return
+        name, ok = QInputDialog.getItem(
+            self, "Repair Turbo profile", "Saved profile", self.legacy_profiles, 0, False
+        )
+        if not ok:
+            return
+        options = {f"{label} + Automatic": mode for mode, label in POWER_LABELS.items()}
+        choice, ok = QInputDialog.getItem(
+            self, "Repair Turbo profile",
+            f"Save a replacement in '{name}'. Lighting stays unchanged.\n"
+            "Select the profile separately to apply it.",
+            list(options), 0, False,
+        )
+        if ok and choice in options:
+            self.request(self.core.repair_turbo_profile, name, options[choice])
 
     def rename_global_dialog(self):
         cur = self.view.store.get("active_profile", "Daily")
@@ -137,12 +156,9 @@ class WindowActionsMixin:
         pt, history = self.reading
         if self.preview == "offline" or not self.view.connected:
             pt, history = {}, []
-        if self.preview == "linux":
-            self.cpu.display({"cpu": pt.get("cpu")} if pt else {}, history)
-            self.gpu.display({}, [])
-        else:
-            self.cpu.display(pt, history)
-            self.gpu.display(pt, history)
+        self.cpu.display(pt, history)
+        self.gpu.display(pt, history)
+        self.show_diagnostic_rpm(pt)
 
     def on_fx_preview(self, cols):
         if not self.isVisible() or self.stack.currentIndex() != 1 or not self.writable:

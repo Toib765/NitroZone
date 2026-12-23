@@ -8,7 +8,7 @@ class PowerSwitch:
         self.count = 0
         self.failures = 0
 
-    def observe(self, source, apply):
+    def observe(self, source, apply, *, confirmed=False):
         if source is None:
             self.count = 0
             return
@@ -20,7 +20,7 @@ class PowerSwitch:
             self.candidate = source
             self.count = self.failures = 0
         self.count += 1
-        if self.count < 2 or self.failures >= 2:
+        if (not confirmed and self.count < 2) or self.failures >= 2:
             return
         self.count = 0
         if apply(source):

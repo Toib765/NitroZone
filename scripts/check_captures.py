@@ -32,6 +32,7 @@ def summarize(folder):
     for path in sorted(folder.glob("dchu_log_*.txt")):
         counts["capture files"] += 1
         previous = {}
+        cooling = {}
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 if "[CC40:" not in line:
@@ -46,6 +47,16 @@ def summarize(folder):
                         counts["short sensor records"] += 1
                         continue
                     counts["decoded sensor records"] += 1
+                    current = sample["mode_byte"]
+                    counts[f"status byte 26 = 0x{current:02X}"] += 1
+                    # Adjacent successful readings from one process in one
+                    # capture. A gap may span additional user actions.
+                    tag = re.search(r"\[(CC40:\d+)\]", line)
+                    if tag:
+                        last = cooling.get(tag[1])
+                        if last is not None and last != current and 0x20 in (last, current):
+                            counts[f"adjacent status 0x{last:02X} to 0x{current:02X}"] += 1
+                        cooling[tag[1]] = current
                     if sample["suspect"]:
                         counts["unverified sensor records"] += 1
                     if sample["gpu"] is None:

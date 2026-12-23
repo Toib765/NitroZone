@@ -77,7 +77,7 @@ class SystemMixin:
             toggle = ToggleSwitch()
             toggle.setFixedWidth(38)
             toggle.setAccessibleName(title)
-            toggle.clicked.connect(lambda checked, k=key: self.change_input(k))
+            toggle.clicked.connect(lambda checked, k=key: self.change_input(k, checked))
             self.input_controls[key] = toggle
             inputs.addLayout(row(label(title, "normal", wrap=True), toggle))
             if key == "swap_win_fn":
@@ -108,11 +108,11 @@ class SystemMixin:
         layout.addStretch()
         return root
 
-    def change_input(self, key):
+    def change_input(self, key, checked):
         if key == "camera":
-            self.request(self.core.toggle_camera)
+            self.request(self.core.toggle_camera, checked)
         else:
-            self.request(self.core.toggle_kbd_lock, key)
+            self.request(self.core.toggle_kbd_lock, key, checked)
 
     def available_switch(self):
         if self.writable and not self.mux_busy:
@@ -187,6 +187,8 @@ class SystemMixin:
         for key, toggle in self.input_controls.items():
             val = self.view.camera_on if key == "camera" else self.view.kbd_locks[key]
             toggle.setChecked(bool(val))
+            toggle.setEnabled(val is not None)
+            toggle.setToolTip("Unavailable. Reopen System to check again." if val is None else "")
         for key, toggle in self.preferences.items():
             val = self.view.autostart_on if key == "autostart" else self.view.store["settings"].get(key)
             toggle.setChecked(bool(val))

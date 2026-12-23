@@ -274,14 +274,16 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(c.fx.mode, "music_eq")
         self.assertEqual(c.view.charge_state, {"what": "limit", "start": 60, "stop": 90})
 
-    def test_idle_dashboard_has_no_hidden_sensor_reads(self):
+    def test_hidden_tray_refreshes_cooling_without_chart_history(self):
         c = self.c
         c.window_visible = False
         c._hardware_applied = True
         poll = background._PollState(True)
-        with patch.object(c.h, "get_buffer") as sensor:
+        with patch.object(c.h, "get_buffer", wraps=c.h.get_buffer) as sensor:
             c.worker.call(c._tick, poll)
-            sensor.assert_not_called()
+            c.worker.call(c._tick, poll)
+            sensor.assert_called_once_with(12)
+            self.assertFalse(c.history)
 
     def test_resume_waits_for_driver_and_reapplies_once(self):
         c = self.c
@@ -291,7 +293,7 @@ class DemoTests(unittest.TestCase):
         with (
             patch.object(c, "demo", False),
             patch.object(c, "_reapply_after_wake") as restore,
-            patch.object(c.h, "get_buffer", side_effect=[(-1, bytes(64)), (12, bytes(64))]),
+            patch.object(c.h, "get_buffer", side_effect=[(-1, bytes(64)), c.h.get_buffer(12)]),
         ):
             c.resume()
             c.worker.call(c._probe, poll, 1)

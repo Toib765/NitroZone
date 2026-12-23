@@ -16,9 +16,7 @@ from ..components.layout import (
 )
 from ..components.telemetry import DeviceCard
 from ..theme import set_accent
-
-MODES = {"quiet": "Quiet", "ent": "Entertainment", "perf": "Performance", "turbo": "Turbo"}
-FANS = {"auto": "Auto", "max": "Maximum", "noiseless": "Noiseless", "custom": "Custom"}
+from nitrozone.modes import FAN_LABELS as FANS, POWER_LABELS as MODES, TURBO_FAN_NOTE, fan_available, needs_review
 
 
 class PaletteStrip(QWidget):
@@ -53,7 +51,12 @@ def shortcut(name, title, go, value, preview=None):
     captions.addWidget(label(title, "status"))
     captions.addWidget(value)
     content = row(
-        glyph(name, "#b1bed1", 20), captions, None, *([preview] if preview else []), glyph("right", size=16), gap=12
+        glyph(name, "#b1bed1", 20),
+        captions,
+        None,
+        *([preview] if preview else []),
+        glyph("right", size=16),
+        gap=12,
     )
     content.setContentsMargins(17, 8, 14, 8)
     widget.setLayout(content)
@@ -77,6 +80,7 @@ class OverviewMixin:
                 ("Rename profile…", self.rename_global_dialog),
             ],
         )
+        self.repair_turbo = self.profile_menu.menu().addAction("Repair Turbo profile…", self.repair_turbo_dialog)
         self.profile_label = label("Profile")
         root, layout = page("Overview", self.source_label, self.profile_label, self.profile, self.profile_menu)
         self.overview_note = label("", "note", wrap=True)
@@ -102,7 +106,9 @@ class OverviewMixin:
         layout.addWidget(self.fan_card)
         self.light_summary, self.limit_summary = label(), label()
         self.strip = PaletteStrip()
-        self.light_link = shortcut("Lighting", "Lighting", lambda: self.switch_tab(1), self.light_summary, self.strip)
+        self.light_link = shortcut(
+            "Lighting", "Lighting", lambda: self.switch_tab(1), self.light_summary, self.strip
+        )
         self.battery_link = shortcut("Battery", "Charge limit", lambda: self.switch_tab(2), self.limit_summary)
         links = QHBoxLayout()
         links.setSpacing(15)
@@ -115,23 +121,41 @@ class OverviewMixin:
     def refresh_overview(self, writable):
         st, ls = self.view.store, self.view._ls()
         self.profile.sync(st["profile_order"], st["active_profile"])
-        self.profile.setEnabled(writable)
+        can_change = writable and self.view.cooling.confirmed and self.view.cooling.fan != "turbo_fan"
+        self.profile.setEnabled(can_change)
         self.profile_menu.setEnabled(writable)
+        self.legacy_profiles = [
+            name for name, profile in st["profiles"].items() if needs_review(profile["mode"], profile["fan"])
+        ]
+        self.repair_turbo.setVisible(bool(self.legacy_profiles))
         for widget in (self.profile_label, self.profile, self.profile_menu, self.power_card, self.fan_card):
             widget.setVisible(self.preview == "win")
         mode, fan = ls.get("mode"), ls.get("fan")
         self.mode_label.setText(MODES.get(mode, "Unconfirmed"))
         for key, b in self.mode_btns.items():
-            b.setEnabled(writable)
+            b.setEnabled(can_change)
             set_accent(b, "on" if mode == key else "")
         for key, b in self.fan_btns.items():
-            valid = key in ("auto", "max") or mode == "ent" or (mode == "perf" and key == "custom")
-            b.setEnabled(writable and valid)
+            valid = fan_available(mode, key)
+            if key == "turbo_fan":
+                b.setVisible(mode == "perf")
+                b.setToolTip(TURBO_FAN_NOTE)
+            if key == "noiseless":
+                b.setVisible(mode != "perf")
+            b.setEnabled(can_change and valid)
             set_accent(b, "on" if fan == key else "")
-        tip = {"ent": "All fan modes available", "perf": "Noiseless needs Entertainment"}.get(
-            mode, "Auto or Maximum only"
-        )
-        self.fan_state.setText("Unconfirmed" if fan == "unknown" else tip)
+        self.fan_state.setText("Turbo fan · Acer only" if fan == "turbo_fan" else FANS.get(fan, "Unconfirmed"))
+        if writable:
+            if self.view.cooling.fan == "turbo_fan":
+                notice = TURBO_FAN_NOTE
+            elif not self.view.cooling.confirmed:
+                notice = self.view.cooling.reason + " Open Diagnostics to check the readings."
+            elif mode == "unknown":
+                notice = "Choose a power mode to resume."
+            else:
+                notice = ""
+            self.overview_note.setText(notice)
+            self.overview_note.setVisible(bool(notice))
         led = self.view._led()
         effect = led["effect"] if led["fx_mode"] == "off" else led["fx_mode"]
         self.light_summary.setText(

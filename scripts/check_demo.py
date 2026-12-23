@@ -15,10 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
 import nitroctl as n
-from PySide6.QtCore import QPoint, QThread, Qt
+from PySide6.QtCore import QPoint, QThread, QThreadPool, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtGui import QFontInfo
 
+from nitrozone.backends.windows.battery_info import BatteryReport
+from nitrozone.ui.pages.diagnostics import _collect_battery
 from nitrozone.ui.signals import SignalBridge
 from nitrozone.version import VERSION
 from nitrozone.ui.resume import ResumeFilter, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC
@@ -65,7 +67,7 @@ def check_layout(app, win):
                 assert not widget.geometry().intersects(other.geometry()), "Lighting preferences overlap"
 
     win.resize(854, 600)
-    for i in range(4):
+    for i in range(5):
         win.navigation[i].click()
         fit()
         if i != 1:
@@ -178,7 +180,38 @@ def check():
         assert "Sample data" in win.header_version.text()
         assert f"v{VERSION}" in win.header_version.text()
         assert win.thread() == QThread.currentThread()
-        assert win.stack.count() == 4
+        assert win.stack.count() == 5
+        win.showMinimized()
+        wait_for(lambda: win.isMinimized() and not core.window_visible)
+        win.showNormal()
+        wait_for(lambda: not win.isMinimized() and core.window_visible)
+        win.navigation[4].click()
+        assert win.diag_mode.text() == "Entertainment" and win.diag_fan.text() == "Auto"
+        assert win.diag_values[0].text() == "0x02" and "RPM" in win.diag_rpm.text()
+        with patch("nitrozone.backends.windows.battery_info.read_battery", side_effect=AssertionError("Real battery in demo")):
+            win.battery_read.click()
+            assert win.diag_cycles.text() == "83" and win.diag_ratio.text() == "96.5%"
+            assert win.diag_capacity.text() == "57.90 / 60.00 Wh"
+        # Simulate a Windows reply on the Qt pool without changing the controller's
+        # demo flag or allowing any real system calls.
+        with patch("nitrozone.backends.windows.battery_info.read_battery",
+                   return_value=BatteryReport("powercfg", None, 58080, 60000, True)):
+            QThreadPool.globalInstance().start(lambda: _collect_battery(bridge))
+            wait_for(lambda: win.diag_ratio.text() == "96.8%")
+            assert win.diag_cycles.text() == "Unavailable"
+            assert win.diag_capacity.text() == "58.08 / 60.00 Wh"
+            assert "powercfg" in win.battery_hint.text()
+            assert win.battery_read.isEnabled()
+        # Acer's driver can disappear during sleep. The Windows report remains
+        # independent, and the real battery provider is never used in demo mode.
+        with patch.object(win.view, "connected", False):
+            win.refresh_diagnostics()
+            assert win.battery_read.isEnabled() and not win.diag_refresh.isEnabled()
+            assert win.diag_ratio.text() == "96.8%"
+            win.battery_read.click()
+            assert win.diag_ratio.text() == "96.5%"
+        win.refresh_diagnostics()
+        win.navigation[0].click()
         assert win.battery_percent.text() == "78%"
         assert win.cpu.value.text().isdigit() and win.gpu.value.text().isdigit()
         assert len(win.cpu.trace.samples) == 30
@@ -188,16 +221,89 @@ def check():
         assert win.cpu.unit.text() == "°C"
         icon_key = win.windowIcon().cacheKey()
         assert not win.windowIcon().isNull()
-        win.mode_btns["turbo"].click()
-        wait_for(lambda: win.view._ls()["mode"] == "turbo")
+        win.light_link.click()
+        # Qt has already changed the current combo item when the worker replies.
+        # A rejected request must put it back even if the saved value never changed.
+        with patch.object(core.h, "ex", return_value=(False, bytes(64))):
+            choose(win.hardware, "wave")
+            wait_for(lambda: "failed" in win.fx_badge.text() and win.hardware.currentData() == "static")
+            choose(win.preset, "Nitro Red")
+            wait_for(lambda: win.preset.currentData() == "Pure White" and not core._fading)
+        win.navigation[0].click()
+        assert not win.repair_turbo.isVisible()
+        def simulate_old_profile():
+            core.store["profiles"]["Gaming"].update(mode="turbo", fan="auto")
+            core._notify()
+
+        core.worker.call(simulate_old_profile)
+        wait_for(lambda: win.repair_turbo.isVisible())
+        with patch.object(QInputDialog, "getItem", side_effect=[("Gaming", True), ("", False)]):
+            win.repair_turbo.trigger()
+        assert win.view.store["profiles"]["Gaming"]["mode"] == "turbo"
+        with patch.object(QInputDialog, "getItem", side_effect=[("Gaming", True), ("Performance + Automatic", True)]):
+            win.repair_turbo.trigger()
+        wait_for(lambda: not win.repair_turbo.isVisible())
+        assert win.view.store["profiles"]["Gaming"]["mode"] == "perf"
+        assert win.view._ls()["mode"] == "ent"
+        assert set(win.mode_btns) == {"quiet", "ent", "perf"}
+        for combo in (win.cb_ac_mode, win.cb_bat_mode):
+            assert [combo.itemData(i) for i in range(combo.count())] == list(win.mode_btns)
+        win.mode_btns["quiet"].click()
+        wait_for(lambda: win.view._ls()["mode"] == "quiet")
         assert win.windowIcon().cacheKey() != icon_key and win.windowTitle() == "NitroZone"
         assert win.tray.icon().cacheKey() == win.windowIcon().cacheKey()
         assert not win.fan_btns["custom"].isEnabled()
+        assert not win.fan_btns["turbo_fan"].isVisible()
+        win.mode_btns["perf"].click()
+        wait_for(lambda: win.view._ls()["mode"] == "perf")
+        assert win.fan_btns["max"].isEnabled()
+        assert win.fan_btns["turbo_fan"].isVisible() and not win.fan_btns["turbo_fan"].isEnabled()
+        assert not win.fan_btns["noiseless"].isVisible()
+        actions = {a.text(): a for a in win.tray_menu.actions()}
+        assert {k for k in actions if k.startswith("Mode:")} == {
+            "Mode: Quiet", "Mode: Entertainment", "Mode: Performance"
+        }
+        assert actions["Fan: Maximum"].isEnabled()
+        assert not actions["Fan: Turbo fan (Acer only)"].isEnabled()
+        with patch.object(core.h, "_dry_code", return_value=0x20), patch.object(core.h, "set") as write:
+            win.diag_refresh.click()
+            wait_for(lambda: win.diag_fan.text() == "Turbo fan")
+            actions = {a.text(): a for a in win.tray_menu.actions()}
+            assert actions["Fan: Turbo fan (Acer only)"].isChecked()
+            assert win.fan_btns["turbo_fan"].property("accent") == "on"
+            assert not win.fan_btns["max"].isEnabled() and not win.mode_btns["quiet"].isEnabled()
+            assert "Turbo fan" in win.tray.toolTip()
+            write.assert_not_called()
+        with patch.object(core.h, "_dry_code", return_value=0x04):
+            win.diag_refresh.click()
+            wait_for(lambda: win.diag_fan.text() == "Unconfirmed")
+            assert not win.fan_btns["auto"].isEnabled()
+            assert win.overview_note.isVisible()
+        win.diag_refresh.click()
+        wait_for(lambda: win.fan_btns["max"].isEnabled())
         win.fan_btns["max"].click()
         wait_for(lambda: win.view._ls()["fan"] == "max")
+        with (
+            patch.object(core.h, "set", wraps=core.h.set) as send,
+            patch.object(core.h, "appset", wraps=core.h.appset) as publish,
+        ):
+            win.mode_btns["perf"].click()
+            win.fan_btns["max"].click()
+            for label in ("Mode: Performance", "Fan: Maximum"):
+                next(action for action in win.tray_menu.actions() if action.text() == label).trigger()
+            core.worker.call(lambda: None)
+            app.processEvents()
+            assert core.view.cooling.fan == win.view.cooling.fan == "max"
+            send.assert_not_called()
+            publish.assert_not_called()
 
         win.battery_link.click()
         assert win.stack.currentIndex() == 2
+        with patch.object(core.h, "ex", return_value=(False, bytes(64))):
+            win.btn_ch_read.click()
+            wait_for(lambda: win.charge_badge.text() == "Unconfirmed")
+        win.btn_ch_read.click()
+        wait_for(lambda: "80%" in win.charge_badge.text())
         choose(win.cb_ch_start, 95)
         assert not win.btn_ch_lim.isEnabled() and win.limit_hint.isVisible()
         choose(win.cb_ch_start, 50)
@@ -244,8 +350,11 @@ def check():
         win.navigation[3].click()
         choose(win.refresh_rate, 60)
         wait_for(lambda: win.view.cur_hz == 60)
+        # An Acer hotkey changed Fn Lock after the last UI refresh.
+        core.worker.call(core.h.appset, 1, 36, bytes([1, 1, 2]))
         win.input_controls["win_lock"].click()
         wait_for(lambda: win.view.kbd_locks["win_lock"])
+        assert not win.view.kbd_locks["fn_lock"] and not win.input_controls["fn_lock"].isChecked()
         win.preferences["autostart"].click()
         wait_for(lambda: win.view.autostart_on)
         with (
@@ -281,13 +390,12 @@ def check():
                 writes.reset_mock()
 
         check_layout(app, win)
-        choose(win.environment, "linux")
-        assert not win.graphics.isVisible()
-        win.navigation[0].click()
-        assert not win.power_card.isVisible() and win.cpu.value.text().isdigit()
-        assert win.gpu.value.text() == "—"
-        assert not win.keyboard_card.isVisible()
+        assert win.environment.count() == 2
         choose(win.environment, "offline")
+        assert not win.graphics.isVisible()
+        assert not win.battery_read.isEnabled() and win.diag_fan.text() == "—"
+        win.navigation[0].click()
+        assert not win.power_card.isVisible() and not win.keyboard_card.isVisible()
         assert win.cpu.value.text() == "—" and not win.profile.isVisible()
         assert all(not sl.isEnabled() for sl in (win.sl_sp, win.sl_fps, win.sl_sens, win.sl_br))
         choose(win.environment, "win")
@@ -305,7 +413,9 @@ def check():
         core.stop()
         sys.excepthook = old_hook
     print(
-        "Qt demo passed. All four pages, mode icons, keyboard and lid, effect sliders, calibration, lid animation, brightness, responsive layouts, both GPU directions, read-only previews and shutdown verified."
+        "Qt demo passed. All five pages, minimize and restore, repeated cooling clicks, tray, battery report, "
+        "mode icons, keyboard locks, keyboard and lid, effect sliders, calibration, lid animation, brightness, "
+        "responsive layouts, both GPU directions, offline demo and shutdown verified."
     )
 
 

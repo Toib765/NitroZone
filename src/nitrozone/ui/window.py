@@ -1,6 +1,6 @@
 """Qt window, navigation, and tray lifetime."""
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +28,7 @@ from nitrozone.ui.components.layout import (
 )
 from nitrozone.ui.icons import icon
 from nitrozone.ui.pages.battery import BatteryMixin
+from nitrozone.ui.pages.diagnostics import DiagnosticsMixin
 from nitrozone.ui.pages.lighting import LightingPageMixin
 from nitrozone.ui.pages.overview import OverviewMixin
 from nitrozone.ui.pages.system import SystemMixin
@@ -40,6 +41,7 @@ class NitroWindow(
     OverviewMixin,
     BatteryMixin,
     SystemMixin,
+    DiagnosticsMixin,
     LightingPageMixin,
     TrayMixin,
     WindowActionsMixin,
@@ -93,10 +95,19 @@ class NitroWindow(
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.core.window_visible = True
+        self.core.window_visible = not self.isMinimized()
         if not self._dark_bar_applied:
             self._dark_bar_applied = True
             w.apply_dark_titlebar(self)
+
+    def hideEvent(self, event):
+        self.core.window_visible = False
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.core.window_visible = self.isVisible() and not self.isMinimized()
 
     def closeEvent(self, event):
         if self.core.demo or not self.tray.isSystemTrayAvailable():
@@ -107,7 +118,6 @@ class NitroWindow(
         else:
             self.log_dialog.hide()
             event.ignore()
-            self.core.window_visible = False
             self.hide()
 
     def prepare_shutdown(self, _manager=None):
@@ -116,7 +126,7 @@ class NitroWindow(
         self.close()
 
     def bring_to_front(self):
-        self.core.window_visible = True
+        was_visible = self.core.window_visible
         self.show()
         if self.isMinimized():
             self.showNormal()
@@ -124,6 +134,9 @@ class NitroWindow(
         self.activateWindow()
         self.core.post(self.core.sync_led_from_hw)
         self.core.post(self.core.refresh_graphics)
+        # Restoring a window already schedules a fresh telemetry sample.
+        if was_visible:
+            self.core.post(self.core.refresh_cooling, key="read-cooling")
         self.refresh_all()
 
     def quit_app(self):
@@ -143,7 +156,7 @@ class NitroWindow(
         body.setSpacing(0)
         body.addWidget(self._build_rail())
         self.stack = QStackedWidget()
-        for builder in (self.build_overview, self.build_lighting, self.build_battery, self.build_system):
+        for builder in (self.build_overview, self.build_lighting, self.build_battery, self.build_system, self.build_diagnostics):
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setFrameShape(QFrame.Shape.NoFrame)
@@ -177,7 +190,7 @@ class NitroWindow(
         if self.core.demo:
             self.environment = Choice(
                 "Simulation environment",
-                {"win": "Windows demo", "linux": "CachyOS demo", "offline": "Offline demo"},
+                {"win": "Windows demo", "offline": "Offline demo"},
                 self.change_preview,
                 162,
             )
@@ -188,7 +201,7 @@ class NitroWindow(
         rail, layout = frame("rail", pad=(10, 18, 10, 17), gap=6)
         rail.setFixedWidth(167)
         self.navigation = []
-        for i, name in enumerate(("Overview", "Lighting", "Battery", "System")):
+        for i, name in enumerate(("Overview", "Lighting", "Battery", "System", "Diagnostics")):
             action = lambda idx=i: self.switch_tab(idx)
             control = button("  " + name, action, "nav", symbol=name)
             control.setFixedHeight(46)
@@ -239,3 +252,5 @@ class NitroWindow(
             w.set_accent(control, "on" if i == idx else "")
         if idx == 3 and not self.core.demo:
             self.core.post(self.core.refresh_graphics, key="check-displays")
+        if self.writable and (idx == 3 or (idx == 2 and self.view.quiet_hz is None)):
+            self.core.post(self.core.refresh_switches, key="read-switches")

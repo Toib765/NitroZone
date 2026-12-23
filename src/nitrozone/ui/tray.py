@@ -4,6 +4,7 @@ from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from nitrozone.ui import components as w
+from nitrozone.modes import FAN_LABELS, POWER_LABELS, TURBO_FAN_NOTE, fan_available
 
 
 class TrayMixin:
@@ -20,12 +21,17 @@ class TrayMixin:
         if reason in (QSystemTrayIcon.ActivationReason.DoubleClick, QSystemTrayIcon.ActivationReason.Trigger):
             self.bring_to_front()
 
+    def _tray_selection_changed(self, *_):
+        # Checkable QActions change immediately, even if a command later fails.
+        self._tray_sig = None
+
     def _rebuild_tray_menu(self):
         c = self.view
         ls = c._ls()
         led = c._led()
+        can_change = c.cooling.confirmed and c.cooling.fan != "turbo_fan"
         sig = (
-            self.writable,
+            self.writable, can_change,
             tuple(c.store["profile_order"]),
             c.store.get("active_profile"),
             tuple(c.store["rgb_preset_order"]),
@@ -54,6 +60,7 @@ class TrayMixin:
 
         start = len(m.actions())
         pm = m.addMenu("Global Profiles")
+        pm.setEnabled(can_change)
         pg = QActionGroup(pm)
         for nm in c.store["profile_order"]:
             a = QAction(nm, pm, checkable=True)
@@ -73,26 +80,33 @@ class TrayMixin:
 
         m.addSeparator()
         mg = QActionGroup(m)
-        for lbl, key in (
-            ("Mode: Quiet", "quiet"),
-            ("Mode: Entertainment", "ent"),
-            ("Mode: Performance", "perf"),
-            ("Mode: Turbo", "turbo"),
-        ):
-            a = QAction(lbl, m, checkable=True)
+        for key, label in POWER_LABELS.items():
+            a = QAction(f"Mode: {label}", m, checkable=True)
             a.setChecked(ls.get("mode") == key)
+            a.setEnabled(can_change)
             a.triggered.connect(lambda _=False, k=key: self.request(self.core.set_power_mode, k))
             mg.addAction(a)
             m.addAction(a)
 
         m.addSeparator()
         fg = QActionGroup(m)
-        for lbl, key in (("Fan: Auto", "auto"), ("Fan: Maximum", "max")):
-            a = QAction(lbl, m, checkable=True)
+        if ls.get("fan") == "unknown":
+            m.addAction("Fan: Unconfirmed").setEnabled(False)
+        for key, name in FAN_LABELS.items():
+            if not fan_available(ls.get("mode"), key):
+                continue
+            a = QAction(f"Fan: {name}", m, checkable=True)
             a.setChecked(ls.get("fan") == key)
             a.triggered.connect(lambda _=False, k=key: self.request(self.core.set_fan_mode, k))
+            a.setEnabled(can_change)
             fg.addAction(a)
             m.addAction(a)
+        if ls.get("mode") == "perf":
+            info = m.addAction("Fan: Turbo fan (Acer only)")
+            info.setCheckable(True)
+            info.setChecked(ls.get("fan") == "turbo_fan")
+            info.setToolTip(TURBO_FAN_NOTE)
+            info.setEnabled(False)
 
         m.addSeparator()
         a_led = QAction("LEDs On", m, checkable=True)
@@ -136,7 +150,10 @@ class TrayMixin:
 
         m.addSeparator()
         for item in m.actions()[start:]:
-            item.setEnabled(self.writable)
+            item.setEnabled(self.writable and item.isEnabled())
+        for action in m.findChildren(QAction):
+            if action.isCheckable():
+                action.triggered.connect(self._tray_selection_changed)
         a_quit = QAction("Quit", m)
         a_quit.triggered.connect(self.quit_app)
         m.addAction(a_quit)
@@ -147,4 +164,6 @@ class TrayMixin:
             icon = w.make_tray_icon(mode)
             self.tray.setIcon(icon)
             self.setWindowIcon(icon)
-            self.tray.setToolTip(f"NitroZone ({mode.title()})" + (" • DEMO" if self.core.demo else ""))
+        label = POWER_LABELS.get(mode, "Unconfirmed")
+        fan = FAN_LABELS.get(ls.get("fan"), "Unconfirmed")
+        self.tray.setToolTip(f"NitroZone ({label} · {fan})" + (" • DEMO" if self.core.demo else ""))

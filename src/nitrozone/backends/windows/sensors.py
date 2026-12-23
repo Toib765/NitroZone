@@ -1,5 +1,6 @@
 """Decode the OEM telemetry buffer without guessing unknown temperature bytes."""
-from .protocol import AppSettingsError, ID_TO_MODE, serialized
+from .cooling_state import from_status, valid_status
+from .protocol import serialized
 
 
 def _rpm(raw):
@@ -8,9 +9,14 @@ def _rpm(raw):
 
 @serialized
 def status(h):
-    r, b = h.get_buffer(0x0C)
-    if r != 12 or len(b) < 27:
+    try:
+        r, b = h.get_buffer(0x0C)
+    except OSError:
+        r, b = -1, b""
+    if not valid_status(r, b):
+        h.ready = False
         return {"ret": r if r != 12 else -1, "cpu": None, "gpu": None, "hw_mode": None}
+    h.ready = True
     gpu_awake = bool(b[25])
     gpu_raw = int(b[21])
     gpu_temp = None if (not gpu_awake and gpu_raw == 0x14) else gpu_raw
@@ -22,19 +28,7 @@ def status(h):
         if value is not None and (value == 0 or value >= 0x80)
     )
 
-    try:
-        hw_id = h.read_appset(1, 1, 1)[0]
-    except AppSettingsError:
-        hw_id = None
-    hw_mode = ID_TO_MODE.get(hw_id)
-    if not hw_mode:
-        if b[26] == 0x80:
-            hw_mode = "quiet"
-        elif b[26] == 0x02:
-            hw_mode = "ent"
-        elif b[26] == 0x08:
-            hw_mode = "perf"
-
+    observed = from_status(h, b[26])
     return {
         "ret": r,
         "fan1": _rpm((b[2] << 8) | b[3]),
@@ -45,6 +39,8 @@ def status(h):
         "gpu": gpu_temp,
         "gpu_awake": gpu_awake,
         "suspect": suspect,
-        "hw_mode": hw_mode,
+        "hw_mode": None if observed.mode == "unknown" else observed.mode,
+        "hw_fan": observed.fan,
+        "cooling": observed,
         "mode_byte": int(b[26]),
     }

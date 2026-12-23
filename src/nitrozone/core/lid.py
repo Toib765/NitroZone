@@ -38,6 +38,7 @@ class LidMixin:
         return (
             self._lighting_ready()
             and not self._fading
+            and not self._led_pending
             and not self._lid_failed
             and led["fx_mode"] == "off"
             and lid_active(led)
@@ -103,12 +104,11 @@ class LidMixin:
             self._notify()
             return False
         self._reset_idle_for_manual_led()
-        previous = led.get("lid_mode", "follow")
+        if led["fx_mode"] == "off":
+            target = self._edit_light()
+            target["lid_mode"] = mode
+            return self._send_light(target)
         led["lid_mode"] = mode
-        if led["fx_mode"] == "off" and self._apply_hw_led() is False:
-            led["lid_mode"] = previous
-            self._notify()
-            return False
         self._lid_failed = False
         self.h.reset_fx_cache()
         self.schedule_save()

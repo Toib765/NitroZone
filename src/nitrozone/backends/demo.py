@@ -14,9 +14,6 @@ class DemoDevice(DryRun):
             {(1, 1): b"\x03", (1, 36): bytes([2, 1, 2]), (1, 6): b"\x01", (2, 80): b"\x01", (2, 35): b"\x04"}
         )
 
-    def set(self, cmd, data):
-        return True
-
     def ex(self, data256, quiet=False):
         out = bytearray(64)
         if data256[0] == 0x1F:
@@ -57,6 +54,7 @@ class DemoDevice(DryRun):
         data[18] = sample["cpu"]
         data[21] = sample["gpu"]
         data[25] = 1
+        data[26] = self._dry_code()
         return 12, bytes(data)
 
 

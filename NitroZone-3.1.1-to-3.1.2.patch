@@ -1,0 +1,1474 @@
+diff --git a/README.md b/README.md
+index 9bf2d9d8591929a462e8264e21f60847525867dd..a5f42c8b6742fdac4f532dd3bc14511c8a46cf84 100644
+--- a/README.md
++++ b/README.md
+@@ -1,16 +1,14 @@
+-# NitroZone 3.1.1
++# NitroZone 3.1.2
+ 
+ A Windows x64 control center for the **Acer Nitro AN516-74G1**. This source candidate keeps the 3.1.0 keyboard calibration, independent software lid effects, profiles and tray colors.
+ 
+ - Hardware lighting changes commit after the final accepted frame and successful OEM settings sync. A partial result leaves the previous saved choice in place and displays a warning.
+ - Each accepted manual charge command gets one readback. A mismatch shows the returned setting. Missing or malformed data shows **Unconfirmed**. Use the circular arrow to refresh.
+-- Maximum fans are blocked in Turbo while that combination remains unverified. A saved profile with that pair is preserved. Select Turbo with Auto, or Performance with Maximum, and explicitly save your chosen replacement.
++- Power mode offers Quiet, Entertainment and Performance. Acer lists Turbo fan under **FAN speed control**. NitroZone displays it as an unavailable option under Performance while the command is unverified.
++- Old Turbo profiles stay on disk. Use **Overview → … → Repair Turbo profile** to choose a replacement power mode with Automatic fans. This keeps the profile's lighting and saves the change without applying it. Select the repaired profile separately to use it.
++- When the last active state contains Turbo, startup restoration pauses until you select a valid power mode or profile. If that state or an AC or battery rule used Turbo, review both choices under **Battery** before enabling automatic switching again.
+ - For a read-only Windows investigation, use [the evidence guide](docs/WINDOWS-EVIDENCE.md). Normal hardware startup can still apply saved settings. Use the separate observer when comparing Acer Control Center.
+ 
+-![Power-mode colors for Quiet, Entertainment, Performance and Turbo](docs/tray.png)
+-
+-![NitroZone Overview with simulated readings](docs/overview.png)
+-
+ [Lighting](docs/lighting.png) · [Battery](docs/battery.png) · [System with discrete graphics active](docs/system.png)
+ 
+ ## Try it without building
+@@ -128,7 +126,7 @@ See [validation notes](docs/VALIDATION.md) for test coverage, capture analysis a
+ 
+ 1. Choose **Quit** from the old NitroZone tray menu to let it save. Keep the old working copy until you have checked the new version.
+ 2. Work in a separate source folder or a clean Git branch. Run the tests and demo first. Applying a source patch does not replace an installed executable.
+-3. Hardware mode reads the same `%APPDATA%\nitro\state.json` as the earlier version. If this file exists, NitroZone makes a one-time copy named `state.before-3.1.1.json` in the same directory before loading it. An existing backup is left untouched.
++3. Hardware mode reads the same `%APPDATA%\nitro\state.json` as the earlier version. If this file exists, NitroZone makes a one-time copy named `state.before-3.1.2.json` in the same directory before loading it. An existing backup is left untouched.
+ 4. If you need to revert, exit NitroZone, preserve your current settings file separately, and copy the backup back to `state.json` before starting the old version.
+ 
+ Global profile names and order, independent RGB presets, lighting parameters, automation preferences and preferred charge thresholds use the existing schema. A manual charge limit stays separate from startup, wake and profile writes.
+@@ -158,8 +156,8 @@ The optional `--minimized` flag starts the hardware app in the tray. A second ha
+ 
+ | Area | Behavior |
+ | --- | --- |
+-| Power | Quiet, Entertainment, Performance and Turbo. Power changes select Auto fans. |
+-| Cooling | Auto in Turbo. Auto and Maximum in the other modes. Noiseless requires Entertainment. Built-in Custom curves require Entertainment or Performance. A failed custom table triggers one Auto recovery attempt. Check the OEM controls if the fan state is unconfirmed. |
++| Power | Quiet, Entertainment and Performance. Power changes select Auto fans. |
++| Cooling | Auto and Maximum are separate from Turbo fan. Only use Turbo fan in Acer if selectable. Noiseless requires Entertainment. Built-in Custom curves require Entertainment or Performance. A failed custom table triggers one Auto recovery attempt. Check the OEM controls if the fan state is unconfirmed. |
+ | Sensors | CPU and GPU temperatures, GPU sleep indication, fan speeds and duty readings. The dashboard and temperature lighting share readings. |
+ | Battery | Apply a manual charge window or select Full Charge. The start value must be below the stop value. |
+ | Graphics | Windows refresh rates and the MSHybrid or discrete GPU switch. Windows display adapters provide an estimate of GPU routing. Unknown mode blocks switching. The worker checks the estimate again before writing. A successful change blocks further requests for this app session. Restart Windows manually when ready. |
+@@ -173,7 +171,7 @@ The GPU estimate is based on active Windows display adapters. External displays
+ 
+ ## Rebuilding after the 3.0.0 Lighting error
+ 
+-Use a fresh 3.1.1 source folder. If the previous build already installed all dependencies, run `build.bat` again. It runs the device-free tests and the Qt UI check before packaging. To run only the UI check from PowerShell, use `python scripts\check_demo.py`. Keep the existing Windows fonts and Python installation. The check needs no manual font downloads.
++Use a fresh 3.1.2 source folder. If the previous build already installed all dependencies, run `build.bat` again. It runs the device-free tests and the Qt UI check before packaging. To run only the UI check from PowerShell, use `python scripts\check_demo.py`. Keep the existing Windows fonts and Python installation. The check needs no manual font downloads.
+ 
+ ## Optional Windows build
+ 
+diff --git a/build.bat b/build.bat
+index 7ff7be900ba257ff7576e2977018128eff1691a3..9bb0db69a8b87adca0f7c4bd8f41e28aa0f07b6e 100644
+--- a/build.bat
++++ b/build.bat
+@@ -2,7 +2,7 @@
+ setlocal
+ cd /d "%~dp0"
+ 
+-echo ==== NitroZone v3.1.1 (PySide6): build ====
++echo ==== NitroZone v3.1.2 (PySide6): build ====
+ echo Installing/verifying dependencies...
+ python -m pip install --upgrade pyinstaller -r requirements.txt
+ if errorlevel 1 (
+diff --git a/docs/COMPONENTS.md b/docs/COMPONENTS.md
+index 2ca8ca7b913e0d7bf01ff4cf399eb771414f4641..00ee46a65b1d9fd513828bb6ce9e82c5806b5159 100644
+--- a/docs/COMPONENTS.md
++++ b/docs/COMPONENTS.md
+@@ -5,6 +5,7 @@ Start with `src/nitro_tray.py`. The paths below are relative to `src/nitrozone/`
+ | Component | Files | Responsibility |
+ | --- | --- | --- |
+ | Application | `core/controller.py`, `core/view.py` | Create the selected device, own the session and publish detached UI state. |
++| Power and fan choices | `modes.py` | Three mode labels, supported fan settings and handling of legacy Turbo profiles. |
+ | Device actions | `core/devices.py`, `core/graphics.py` | Power, fans, charging, MUX, refresh, keyboard, camera and app settings. |
+ | Profiles | `core/profiles.py`, `storage/state.py` | Apply and edit profiles, validate settings, create a backup and atomically replace state. |
+ | Lighting | `core/lighting.py`, `core/light_commit.py` | Coordinate LED edits, serialize transitions, check the final frame and publish accepted changes. |
+diff --git a/docs/VALIDATION.md b/docs/VALIDATION.md
+index 316b26a4a511e6c00fe173c3ba9e9c4e79747546..9f86d06a73aa2777e7b7e5c8550a8cfb53b245ae 100644
+--- a/docs/VALIDATION.md
++++ b/docs/VALIDATION.md
+@@ -1,8 +1,8 @@
+-# NitroZone 3.1.1 validation
++# NitroZone 3.1.2 validation
+ 
+ ## Device-free checks
+ 
+-Run `python -m unittest discover -s tests -b` and `python scripts/check_demo.py` from the source root. The candidate has **110 tests**. There were 82 in 3.1.0. Two old expectations for Turbo with Maximum now require refusal before any fan write. The Turbo Auto command sequence is still checked. The other new tests cover 17 reliability scenarios and 11 observer scenarios.
++Run `python -m unittest discover -s tests -b` and `python scripts/check_demo.py` from the source root. The 118 tests include three-mode selection, saved profile migration and the separate Turbo fan observation. The device-free checks exercise the command paths with simulated hardware.
+ 
+ | Test | Expected outcome |
+ | --- | --- |
+@@ -12,7 +12,9 @@ Run `python -m unittest discover -s tests -b` and `python scripts/check_demo.py`
+ | Accept an LED frame and fail OEM sync | Show the partial result. Keep the last saved state. The physical light may already have changed. |
+ | Request 60–75 while the demo device still reports 70–80 | One request and one read, then show the reported 70–80 window and flag a mismatch. |
+ | Read failure or zero-filled reply | Show Unconfirmed. A manual refresh issues a read. |
+-| Saved Turbo with Maximum | Refuse the pair before changing power or fans. Preserve the saved profile. |
++| Saved Turbo with any fan choice | Block restoration, including startup and resume. Do not send a command or guess the intended mode. |
++| Repair a Turbo profile | Cancel leaves the profile alone. Confirm saves the selected mode with Automatic, keeps lighting, and sends no hardware command. |
++| Performance | Show Turbo fan disabled under fans. Keep the Maximum option separate. Check the tray and AC and battery lists for three power modes. |
+ | Observer | Check the exact model, skip unavailable stages, stop on missing status or AC loss during a cooling study, and exclude ambiguous comparisons. |
+ 
+ The hidden Qt check covers four pages, rejected selections, charge refresh, tray state, keyboard and lid controls, saved presets, layout changes, GPU switching and exit. Python and offscreen Qt tests cannot certify a Windows installation, OEM library loading, hardware response, audio, native notifications or sleep/resume. Run the [Windows checks](WINDOWS-EVIDENCE.md) before publishing.
+@@ -25,7 +27,7 @@ The lighting checks cover all 102 key centers, the six row lengths, clear WASD k
+ 
+ The checks exercise the labels, dots and keyboard controls on enabled effects, including 0.1× changes between sensitivity labels. They also verify disabled controls ignore edits and retain their settings. At each window size, label boxes must fit in the slider without overlaps. Runtime checks use offscreen Qt at standard and 125% scale, with font discovery disabled, and with the minimal plugin at 125%.
+ 
+-The four tray icons were rendered and compared with v3.0.1 at 16, 20, 24, 32 and 40 pixels. All matched. On Windows, confirm that the window and tray use the classic N in the active power color. The executable and app header use the upright amber emblem. The lid preview should keep the chosen color independently of the power mode. The layout follows the photographed AN516-74G1. RGB zone edges are visual estimates. To compare them on hardware, use a static color on one zone at a time and check where adjacent keys pick up light. The simulator cannot verify this.
++The three power choices use green, cyan and amber tray icons. On Windows, confirm that the window and tray use the classic N in the active power color. The executable and app header use the upright amber emblem. The lid preview should keep the chosen color independently of the power mode. The layout follows the photographed AN516-74G1. RGB zone edges are visual estimates. To compare them on hardware, use a static color on one zone at a time and check where adjacent keys pick up light. The simulator cannot verify this.
+ 
+ ## Zone and lid checks in 3.1.0
+ 
+@@ -65,7 +67,7 @@ The 12 supplied files included several processes. Only CC40 records contributed
+ 
+ - The checker decoded 1,525 status replies. It identified 321 sleeping-GPU markers and one unverified temperature byte.
+ - All 1,085 observed CC40 AppSettings reads returned 4096. All 910 writes returned 1.
+-- The November 15 session beginning at 23:56:11 shows Noiseless using group 4, key 9 set to 1 with key 5 cleared. Maximum used key 5 set to 1. The existing Turbo and Performance bytes are distinct. The recording does not establish the final EC behavior for Turbo combined with Maximum.
++- The November 15 session beginning at 23:56:11 shows Noiseless using group 4, key 9 set to 1 with key 5 cleared. Maximum used key 5 set to 1. A captured sequence containing `0x42` was previously interpreted as a fourth power mode. Acer shows three power modes and a separate Turbo fan choice. The unlabeled capture alone cannot establish the meaning of the command. This version omits that write.
+ - Of 12 observed fan-table payloads, five exactly matched the built-in Entertainment table and three matched Performance. Four differed. They were excluded from the built-in curves.
+ - In the November 15 session beginning at 23:31:40, the GPU field reached raw 148 and returned to 42 in the next record. The cause is unknown. As a conservative display rule, zero and values with the high bit set are marked as unverified, displayed as raw values and excluded from charts and temperature lighting. This rule filters unreliable data. It defines no thermal safety limit.
+ 
+diff --git a/docs/WINDOWS-EVIDENCE.md b/docs/WINDOWS-EVIDENCE.md
+index 3c4998887d6bbb229ecd7f548f734514124e3e78..0be9e338bb039fd1f2dc126b0be5f72eda30c923 100644
+--- a/docs/WINDOWS-EVIDENCE.md
++++ b/docs/WINDOWS-EVIDENCE.md
+@@ -1,23 +1,38 @@
+-# NitroZone 3.1.1 · Windows evidence guide
++# NitroZone 3.1.2 · Windows evidence guide
+ 
+ **Scope**  Windows x64 on Acer Nitro AN516-74G1 only. This is a source candidate for local testing. Keep your working installation until you have checked the new build. No supported device was added.
+ 
+-## Start with one useful experiment
++## Run the three-mode check
+ 
+-Does the reported firmware status change when only the Acer power mode changes? The Windows app sees the same shared mode ID, 2, for both Performance and Turbo. One historical Turbo + Auto interval had status byte 26 equal to `0x20` in 30 consecutive replies. The subsequent Performance + Maximum interval had `0x10` in 25 replies. Both the power mode and fan policy changed, so this cannot identify a Turbo indicator. Thirty readings in one interval count as one observation.
++Acer Nitro Control Center shows **Performance**, **Entertainment** and **Quiet** across the top of System Monitor. **Turbo fan** appears under FAN speed control. The two tests below change one setting at a time.
+ 
+-1. Quit NitroZone from the tray. Closing the window normally leaves it running. Keep your original Acer software installed and use the original AC adapter. Leave the display setup and workload unchanged.
+-2. Note your starting Acer settings. Open Acer Control Center. In a regular PowerShell window, go to the source folder containing `build.bat`. Run the following command with 64-bit Python 3.12. No build, pip install or administrator prompt is required by the script.
++1. Choose **Quit** on NitroZone's tray icon. Leave Acer Nitro Control Center open. Connect the charger. Remember the initial mode and fan setting. Keep displays and workload unchanged.
++2. If the old observer is waiting for input, enter `q` and press **Enter**. Ignore that partial report.
++3. With the standalone file in Downloads, open that folder in File Explorer, click the address bar, type `powershell` and press **Enter**. Run the command below with 64-bit Python. No build or administrator prompt is required by the script.
+ 
+ ```powershell
+-python -I .\src\nitro_observe.py --study modes
++python -I .\nitro_steps.py --study modes
+ ```
+ 
+-3. Change settings manually in Acer only. Follow the prompts for **Performance + Auto → Turbo + Auto → Performance + Auto**. Wait for the UI to settle before pressing Enter. Each step records five samples a second apart. Confirm what Acer actually kept. Use **s** to skip an unavailable choice or **q** at a step prompt to finish. Ctrl+C also ends the observation.
+-4. In Turbo, only look at whether Maximum is available. Do not select Maximum in Turbo. Complete three cycles if supported, and restore your original settings in Acer. The script never restores or changes settings itself. Stop if cooling behaves unexpectedly.
+-5. Review the new `nitro-modes-*.json` file in your working directory. One file contains all three cycles. If collection stopped, inspect `outcome` before drawing conclusions. Share the reviewed JSON privately if you want a second opinion. Keep raw logs and DLLs local.
++If you are using the included source copy, open PowerShell beside `build.bat` and run `python -I .\src\nitro_observe.py --study modes` instead. Use one copy per run.
+ 
+-The same script runs on its own outside the source tree. Change the path to `.\nitro_observe.py` in the command. Use `--cycles 1` for one trial. Normal NitroZone startup can apply saved settings. The separate observer avoids restoring any profile. The optional source-console shortcut `python src\nitro_tray.py --observe` runs the idle study before any controller or Qt startup.
++4. Press **Alt+Tab** to switch to Acer. Select the requested top mode and **Automatic** under FAN speed control. Leave existing selections alone if they already match.
++5. When the display settles, switch back to PowerShell. Press **Enter** on a blank line. Keep the settings unchanged for five readings over about four seconds. At the second prompt, type **y** if both settings stayed selected, **n** if they changed, or **?** if unsure. Press **Enter** after the answer.
++6. Follow the five prompts in order. **Performance → Entertainment → Performance → Quiet → Performance**. Automatic stays selected throughout. Each return to Performance gives a comparison with the starting state.
++7. Use **s** followed by **Enter** to skip an unavailable step before reading. Use **q** followed by **Enter** to finish early. Stop if cooling behaves unexpectedly. Restore your original settings in Acer when done.
++8. The script prints the path of the new `nitro-modes-*.json`. Check the outcome and skipped steps before sharing. Keep raw logs and DLLs local.
++
++## Optional Turbo fan check
++
++Only try this when Acer lets you select Turbo fan with Performance active. Skip it if the choice is unavailable.
++
++```powershell
++python -I .\nitro_steps.py --study turbo
++```
++
++Keep **Performance** at the top. Change only the fan selector from **Automatic → Turbo fan → Automatic**. Use the same Enter and confirmation steps. The output is `nitro-turbo-*.json`. Maximum and Turbo fan are separate choices. No firmware command can be identified from RPM alone.
++
++One round is the default. Use `--cycles 3` to repeat a supported comparison. The source-console shortcut `python src\nitro_tray.py --observe` runs a separate idle check before any controller or Qt startup.
+ 
+ ## Other studies
+ 
+@@ -47,6 +62,6 @@ For charge persistence, use the existing manual refresh on Windows with your nor
+ 
+ ## Release order
+ 
+-1. **3.1.1 reliability** — Verify the guided observations, tray, charge readback, keyboard, sleep and resume on this laptop. Treat a rejected or partial change as unconfirmed.
++1. **3.1.2 cooling correction** — Verify the guided observations, tray, charge readback, keyboard, sleep and resume on this laptop. Treat a rejected or partial change as unconfirmed.
+ 2. **3.1.x distribution** — Review the Windows installer, startup choice, rollback and DLL search paths. Exclude the OEM DLL from public assets. Test the packaged download on Windows without Python before publishing a release.
+ 3. **3.2 usability** — Add a short local history of requested and observed changes, a profile comparison and a reviewed diagnostics export. Revisit hardware features only when a repeatable observation separates them from other changes.
+diff --git a/scripts/check_demo.py b/scripts/check_demo.py
+index ed604a8f48b3034943e690983c7cc0314a285f35..aeb9f0bddf429ff5e393e692ecfca75bff2abddc 100644
+--- a/scripts/check_demo.py
++++ b/scripts/check_demo.py
+@@ -197,16 +197,41 @@ def check():
+             choose(win.preset, "Nitro Red")
+             wait_for(lambda: win.preset.currentData() == "Pure White" and not core._fading)
+         win.navigation[0].click()
+-        win.mode_btns["turbo"].click()
+-        wait_for(lambda: win.view._ls()["mode"] == "turbo")
++        assert not win.repair_turbo.isVisible()
++        def simulate_old_profile():
++            core.store["profiles"]["Gaming"].update(mode="turbo", fan="auto")
++            core._notify()
++
++        core.worker.call(simulate_old_profile)
++        wait_for(lambda: win.repair_turbo.isVisible())
++        with patch.object(QInputDialog, "getItem", side_effect=[("Gaming", True), ("", False)]):
++            win.repair_turbo.trigger()
++        assert win.view.store["profiles"]["Gaming"]["mode"] == "turbo"
++        with patch.object(QInputDialog, "getItem", side_effect=[("Gaming", True), ("Performance + Automatic", True)]):
++            win.repair_turbo.trigger()
++        wait_for(lambda: not win.repair_turbo.isVisible())
++        assert win.view.store["profiles"]["Gaming"]["mode"] == "perf"
++        assert win.view._ls()["mode"] == "ent"
++        assert set(win.mode_btns) == {"quiet", "ent", "perf"}
++        for combo in (win.cb_ac_mode, win.cb_bat_mode):
++            assert [combo.itemData(i) for i in range(combo.count())] == list(win.mode_btns)
++        win.mode_btns["quiet"].click()
++        wait_for(lambda: win.view._ls()["mode"] == "quiet")
+         assert win.windowIcon().cacheKey() != icon_key and win.windowTitle() == "NitroZone"
+         assert win.tray.icon().cacheKey() == win.windowIcon().cacheKey()
+         assert not win.fan_btns["custom"].isEnabled()
+-        assert not win.fan_btns["max"].isEnabled()
+-        assert not next(a for a in win.tray_menu.actions() if a.text() == "Fan: Maximum").isEnabled()
++        assert not win.fan_btns["turbo_fan"].isVisible()
+         win.mode_btns["perf"].click()
+         wait_for(lambda: win.view._ls()["mode"] == "perf")
+         assert win.fan_btns["max"].isEnabled()
++        assert win.fan_btns["turbo_fan"].isVisible() and not win.fan_btns["turbo_fan"].isEnabled()
++        assert not win.fan_btns["noiseless"].isVisible()
++        actions = {a.text(): a for a in win.tray_menu.actions()}
++        assert {k for k in actions if k.startswith("Mode:")} == {
++            "Mode: Quiet", "Mode: Entertainment", "Mode: Performance"
++        }
++        assert actions["Fan: Maximum"].isEnabled()
++        assert not actions["Fan: Turbo fan (Acer only)"].isEnabled()
+         win.fan_btns["max"].click()
+         wait_for(lambda: win.view._ls()["fan"] == "max")
+ 
+diff --git a/scripts/install.ps1 b/scripts/install.ps1
+index c83edfa2107652f5354fc9e9184ec88f88328963..380575875e76d1d8e12006d8bf4e29bb21b1ff31 100644
+--- a/scripts/install.ps1
++++ b/scripts/install.ps1
+@@ -4,7 +4,7 @@ $SrcDist = Join-Path $Root "dist\NitroZone"
+ $Dest = "C:\Program Files\NitroZone"
+ $Exe = Join-Path $Dest "NitroZone.exe"
+ 
+-Write-Host "-- NitroZone v3.1.1 Installer --" -ForegroundColor Cyan
++Write-Host "-- NitroZone v3.1.2 Installer --" -ForegroundColor Cyan
+ 
+ if (-not (Test-Path (Join-Path $SrcDist "NitroZone.exe"))) {
+     Write-Host "ERROR: dist\NitroZone\NitroZone.exe not found. Run build.bat first." -ForegroundColor Red
+@@ -66,7 +66,7 @@ $sc.WorkingDirectory = $Dest
+ $sc.IconLocation = $Exe
+ $sc.Save()
+ 
+-Write-Host "`nInstalled NitroZone v3.1.1 cleanly!" -ForegroundColor Green
++Write-Host "`nInstalled NitroZone v3.1.2 cleanly!" -ForegroundColor Green
+ Write-Host "Starting NitroZone in the system tray now..."
+ Start-ScheduledTask -TaskName "NitroZone"
+ Write-Host "Your settings & profiles are preserved in %APPDATA%\nitro\state.json."
+diff --git a/src/nitro_observe.py b/src/nitro_observe.py
+index 3d28e52681608fd8303f6d91dc74ff135f6f6355..b315230f0c0c413426d4c4457752c19e6eace455 100644
+--- a/src/nitro_observe.py
++++ b/src/nitro_observe.py
+@@ -1,7 +1,8 @@
+ """Windows evidence collector for Acer Nitro AN516-74G1. Standard library only.
+ 
+-Run python -I nitro_observe.py for inventory, or add --study modes for a
+-guided comparison. The normal tray app, saved profiles and UI are never loaded.
++Use --study modes for the three Acer power modes with Automatic fans.
++Use --study turbo separately for Turbo fan under Performance, if selectable.
++No arguments gives an inventory only. This script never loads the tray app.
+ """
+ 
+ import argparse
+@@ -18,8 +19,23 @@ MODELS = {"AN516-74G1", "NITRO AN516-74G1", "ACER NITRO AN516-74G1"}
+ STUDIES = {
+     "inventory": (),
+     "idle": ("Leave the current settings unchanged",),
+-    "modes": ("Performance / Auto", "Turbo / Auto", "Performance / Auto"),
+-    "fans": ("Performance / Auto", "Performance / Maximum", "Performance / Auto"),
++    "modes": (
++        "Performance / Automatic",
++        "Entertainment / Automatic",
++        "Performance / Automatic",
++        "Quiet / Automatic",
++        "Performance / Automatic",
++    ),
++    "turbo": (
++        "Performance / Automatic",
++        "Performance / Turbo fan",
++        "Performance / Automatic",
++    ),
++    "fans": (
++        "Performance / Automatic",
++        "Performance / Maximum",
++        "Performance / Automatic",
++    ),
+     "lid": (
+         "Static / white keyboard / red lid",
+         "Static / white keyboard / blue lid",
+@@ -27,10 +43,14 @@ STUDIES = {
+     ),
+     "brightness": ("Static / level 2", "Static / level 3", "Static / level 2"),
+ }
++ON_AC = {"modes", "fans", "turbo"}
+ # Only previously observed CC40 reads. A shared preference is not an EC readback.
+ COOLING = {"mode_id": (1, 1, 1), "override": (4, 5, 1), "noiseless": (4, 9, 1)}
+ LIGHT = {"effect": (2, 32, 1), "level": (2, 35, 1), "enabled": (2, 80, 1)}
+-COLORS = {name: (2, k, 3) for name, k in zip(("z1", "z2", "z3", "z4", "lid"), (85, 89, 93, 10, 13))}
++COLORS = {
++    name: (2, k, 3)
++    for name, k in zip(("z1", "z2", "z3", "z4", "lid"), (85, 89, 93, 10, 13))
++}
+ SYSTEM32 = 0x800
+ DLL_DIR = 0x100
+ U8 = C.c_ubyte
+@@ -44,7 +64,9 @@ class StopStudy(Exception):
+ def identity():
+     import winreg
+ 
+-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
++    with winreg.OpenKey(
++        winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS"
++    ) as key:
+ 
+         def value(name):
+             try:
+@@ -54,13 +76,19 @@ def identity():
+ 
+         return {
+             name: value(name)
+-            for name in ("SystemManufacturer", "SystemProductName", "BaseBoardProduct", "BIOSVersion")
++            for name in (
++                "SystemManufacturer",
++                "SystemProductName",
++                "BaseBoardProduct",
++                "BIOSVersion",
++            )
+         }
+ 
+ 
+ def check_model(info):
+     if (
+-        info.get("SystemManufacturer", "").strip().upper() not in {"ACER", "ACER INC", "ACER INC."}
++        info.get("SystemManufacturer", "").strip().upper()
++        not in {"ACER", "ACER INC", "ACER INC."}
+         or info.get("SystemProductName", "").strip().upper() not in MODELS
+     ):
+         raise StopStudy("Expected an Acer Nitro AN516-74G1. No OEM library loaded.")
+@@ -84,7 +112,11 @@ def approved_file(root, name):
+     candidate = root / name
+     try:
+         # Never follow a redirected ControlCenter directory or a linked DLL.
+-        if candidate.is_absolute() and candidate.is_file() and candidate.resolve(strict=True) == candidate:
++        if (
++            candidate.is_absolute()
++            and candidate.is_file()
++            and candidate.resolve(strict=True) == candidate
++        ):
+             return candidate
+     except (OSError, RuntimeError):
+         pass
+@@ -122,7 +154,10 @@ def inventory():
+     check_model(info)
+     root = oem_root()
+     choices = ("DCHU/InsydeDCHU.dll", "InsydeDCHU.dll")
+-    files = {name: approved_file(root, name) for name in (*choices, "CC40.exe", "DCHU/DCHUService.exe")}
++    files = {
++        name: approved_file(root, name)
++        for name in (*choices, "CC40.exe", "DCHU/DCHUService.exe")
++    }
+     selected = next((name for name in choices if files[name]), None)
+ 
+     def label(key):
+@@ -135,7 +170,8 @@ def inventory():
+         "board": label("BaseBoardProduct"),
+         "windows_build": sys.getwindowsversion().build,
+         "oem_files": {
+-            name: {"found": bool(path), "version": file_version(path)} for name, path in files.items()
++            name: {"found": bool(path), "version": file_version(path)}
++            for name, path in files.items()
+         },
+         "selected_library": selected,
+     }
+@@ -164,7 +200,9 @@ def reserve_session():
+     if not handle or C.get_last_error() == 183:
+         if handle:
+             kernel.CloseHandle(C.c_void_p(handle))
+-        raise StopStudy("Use Quit in the NitroZone tray or close the other observer first.")
++        raise StopStudy(
++            "Use Quit in the NitroZone tray or close the other observer first."
++        )
+     return handle
+ 
+ 
+@@ -221,17 +259,30 @@ def summarize(report):
+         rows = w["samples"]
+         if w["observed"] != "confirmed" or len(rows) != 5:
+             return None
+-        if report["study"] in ("modes", "fans"):
++        if report["study"] in ON_AC:
+             values = {r["status_26"] for r in rows}
+         else:
+-            values = {r["shared"].get("lid" if report["study"] == "lid" else "level") for r in rows}
++            values = {
++                r["shared"].get("lid" if report["study"] == "lid" else "level")
++                for r in rows
++            }
+         return next(iter(values)) if len(values) == 1 else None
+ 
++    # Each power comparison has its own return to Performance. Do not join
++    # adjacent rounds or let a skipped step move the following labels.
+     triples = []
+-    for i in range(0, len(windows), 3):
+-        group = windows[i : i + 3]
+-        if len(group) != 3:
+-            continue
++    steps = STUDIES[report["study"]]
++    groups = []
++    if len(steps) >= 3:
++        for start in range(0, len(windows), len(steps)):
++            for offset in range(0, len(steps) - 2, 2):
++                group = windows[start + offset : start + offset + 3]
++                if (
++                    tuple(w["requested"] for w in group) == steps[offset : offset + 3]
++                    and len({w["cycle"] for w in group}) == 1
++                ):
++                    groups.append(group)
++    for group in groups:
+         rows = [r for w in group for r in w["samples"]]
+         if len({(r["ac"], r["display_count"]) for r in rows}) != 1:
+             continue
+@@ -245,88 +296,131 @@ def summarize(report):
+                 continue
+         a, b, c = [stable_value(w) for w in group]
+         if a is not None and b is not None and a == c and a != b:
+-            triples.append(f"{a} -> {b} -> {c}")
++            triples.append(f"{group[1]['requested']} | {a} -> {b} -> {c}")
+     return {
+         "complete_windows": sum(len(w["samples"]) == 5 for w in windows),
+-        "pattern_source": {"brightness": "shared.level", "lid": "shared.lid"}.get(report["study"], "status_26"),
++        "pattern_source": {"brightness": "shared.level", "lid": "shared.lid"}.get(
++            report["study"], "status_26"
++        ),
+         "candidate_patterns": dict(Counter(triples)),
+         "missing_shared_values": sum(
+-            v is None for w in windows for r in w["samples"] for v in r["shared"].values()
++            v is None
++            for w in windows
++            for r in w["samples"]
++            for v in r["shared"].values()
+         ),
+     }
+ 
+ 
++def choice(prompt, message, options):
++    while True:
++        answer = prompt(message).strip().lower()
++        if answer == "q":
++            raise StopStudy("Ended by operator.")
++        if answer in options:
++            return answer
++        print("Use one of the choices shown below. Press Enter after each answer.")
++
++
+ def collect(report, reader, cycles, prompt=input, sleep=time.sleep, context=power):
+     study = report["study"]
+     start = time.monotonic()
+     if study == "idle":
+         cycles = 1
+     for cycle in range(1, cycles + 1):
+-        for label in STUDIES[study]:
+-            if study in ("modes", "fans") and context()["ac"] is not True:
++        for number, label in enumerate(STUDIES[study], 1):
++            if study in ON_AC and context()["ac"] is not True:
+                 raise StopStudy("AC power is required for this comparison.")
+-            print(f"Round {cycle}/{cycles}   {label}")
++            print(
++                f"\nRound {cycle}/{cycles}    Step {number}/{len(STUDIES[study])}    {label}"
++            )
++            if study in ON_AC:
++                mode, fan = label.split(" / ")
++                print(
++                    f"  1. Alt+Tab to Acer Nitro Control Center > System Monitor. Select {mode} at the top."
++                )
++                print(
++                    f"  2. Under FAN speed control, select {fan}. If already selected, leave it alone."
++                )
++                print("  3. Wait for Acer to settle. Alt+Tab back here.")
+             reply = ""
+             if study != "idle":
+-                reply = (
+-                    prompt("Set only in Acer Control Center. Enter when settled, s to skip, q to finish: ")
+-                    .strip()
+-                    .lower()
++                reply = choice(
++                    prompt,
++                    "Press Enter to read, s to skip if unavailable, or q to finish: ",
++                    ("", "s"),
+                 )
+-                if reply == "q":
+-                    raise StopStudy("Ended by operator.")
+-                if reply not in ("", "s"):
+-                    raise StopStudy("Unknown choice. Stopped.")
+-            window = {"cycle": cycle, "requested": label, "samples": [], "observed": "unconfirmed"}
++            window = {
++                "cycle": cycle,
++                "requested": label,
++                "samples": [],
++                "observed": "unconfirmed",
++            }
+             report["windows"].append(window)
+             if study != "idle" and reply == "s":
+                 window["observed"] = "skipped"
+                 continue
++            print("Reading for about 4 seconds. Leave Acer unchanged...", flush=True)
+             for i in range(5):
+                 if i:
+                     sleep(1)
+                 observation = context()
+-                if study in ("modes", "fans") and observation["ac"] is not True:
++                if study in ON_AC and observation["ac"] is not True:
+                     raise StopStudy("AC power unavailable. Stopped.")
+                 sample = reader.sample(study)
+                 window["samples"].append(
+-                    {"seconds": round(time.monotonic() - start, 2), **observation, **sample}
++                    {
++                        "seconds": round(time.monotonic() - start, 2),
++                        **observation,
++                        **sample,
++                    }
+                 )
+             if study != "idle":
+-                verdict = (
+-                    prompt("Did the displayed mode or visible lighting stay as requested? [y/n/?] ")
+-                    .strip()
+-                    .lower()
++                question = (
++                    "Did Acer keep BOTH selections"
++                    if study in ON_AC
++                    else "Did the lighting stay as requested"
+                 )
+-                window["observed"] = {"y": "confirmed", "n": "different"}.get(verdict, "unconfirmed")
+-            if label == "Turbo / Auto":
+-                choice = (
+-                    prompt("Look only. Maximum option [e]nabled, [d]isabled, [h]idden, [?] unknown: ")
+-                    .strip()
+-                    .lower()
++                verdict = choice(
++                    prompt,
++                    question + "? Type y, n or ? then Enter (q to finish): ",
++                    ("y", "n", "?"),
+                 )
+-                window["maximum_option"] = {"e": "enabled", "d": "disabled", "h": "hidden"}.get(
+-                    choice, "unknown"
++                window["observed"] = {"y": "confirmed", "n": "different"}.get(
++                    verdict, "unconfirmed"
+                 )
+             latest = window["samples"][-1]
+             print("Fan readings (RPM):", latest["fan1_rpm"], latest["fan2_rpm"])
+             if study in ("lid", "brightness"):
+                 print("Shared settings:", latest["shared"])
+             else:
+-                print("Status byte 26:", " ".join(r["status_26"] for r in window["samples"]))
++                print(
++                    "Status byte 26:",
++                    " ".join(r["status_26"] for r in window["samples"]),
++                )
+ 
+ 
+ def main(argv=None):
+     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+     parser.add_argument("--study", choices=STUDIES, default="inventory")
+-    parser.add_argument("--cycles", type=int, choices=(1, 2, 3), default=3)
++    parser.add_argument(
++        "--cycles",
++        type=int,
++        choices=(1, 2, 3),
++        default=1,
++        help="rounds to record (default 1)",
++    )
+     args = parser.parse_args(argv)
+-    report = {"schema": "nitro-windows-observer-1", "study": args.study, "windows": []}
++    report = {"schema": "nitro-windows-observer-2", "study": args.study, "windows": []}
+     try:
+         report["system"], library = inventory()
+         report["initial"] = power()
+     except (OSError, StopStudy) as exc:
+-        print(str(exc) if isinstance(exc, StopStudy) else "Could not read the Windows inventory.")
++        print(
++            str(exc)
++            if isinstance(exc, StopStudy)
++            else "Could not read the Windows inventory."
++        )
+         return 1
+ 
+     status, handle = "complete", None
+@@ -335,12 +429,20 @@ def main(argv=None):
+             if library is None:
+                 raise StopStudy("No approved ControlCenter DLL found. Inventory only.")
+             handle = reserve_session()
+-            if args.study in ("modes", "fans") and report["initial"]["ac"] is not True:
++            if args.study in ON_AC and report["initial"]["ac"] is not True:
+                 raise StopStudy("Use AC power for this study. Inventory only.")
+             print(
+                 "Use only Acer Control Center. Skip unavailable settings. Keep workload and displays unchanged."
+             )
+             print("Remember your starting settings and restore them in Acer when done.")
++            if args.study == "modes":
++                print(
++                    "Keep Automatic throughout. We return to Performance after each comparison."
++                )
++            elif args.study == "turbo":
++                print(
++                    "Keep Performance throughout. Turbo fan is a fan choice. Skip it if unavailable."
++                )
+             collect(report, Reader(library), args.cycles)
+     except StopStudy as exc:
+         status = str(exc)
+@@ -361,9 +463,13 @@ def main(argv=None):
+     except OSError:
+         print("Cannot save report here. Use a writable folder.")
+         return 1
+-    print(status, "- review before sharing:", path.name)
++    print("Study result:", status)
++    print("Saved here (review before sharing):", path.absolute())
+     if report["summary"]["candidate_patterns"]:
+-        print("Observed A-B-A cycles (correlation only):", report["summary"]["candidate_patterns"])
++        print(
++            "Observed A-B-A cycles (correlation only):",
++            report["summary"]["candidate_patterns"],
++        )
+     if args.study not in ("inventory", "idle"):
+         print("Restore your previous settings in Acer Control Center now.")
+     return int(status != "complete")
+diff --git a/src/nitroctl.py b/src/nitroctl.py
+index b0378ccb8d6edc9695eab7669a1e0c80b812af50..8fc2f0a33ca6ca3df5db61cd1e8485628048420e 100644
+--- a/src/nitroctl.py
++++ b/src/nitroctl.py
+@@ -19,7 +19,6 @@ from nitrozone.backends.windows.protocol import (
+     resource_dir,
+     EFFECTS,
+     EFFECT_UI,
+-    TURBO_BYTE,
+     ZONE_KEYS,
+     LOGO_KEY,
+     WB_SCALE,
+diff --git a/src/nitrozone/backends/windows/cooling.py b/src/nitrozone/backends/windows/cooling.py
+index df346d2fd907797d1a796fe703d4e2c65ac35b6c..509f19a510879d44e62e12fe5f2c9b0fea829ed7 100644
+--- a/src/nitrozone/backends/windows/cooling.py
++++ b/src/nitrozone/backends/windows/cooling.py
+@@ -1,9 +1,9 @@
+ """Power and fan transactions. Report recovery separately from requested success."""
+ 
+ from dataclasses import dataclass
+-from nitrozone.modes import blocked_pair, TURBO_MAX_NOTE
++from nitrozone.modes import fan_available, needs_review, LEGACY_NOTE, TURBO_FAN_NOTE
+ 
+-from .protocol import ALL_MODES, MODES, TURBO_BYTE, POWER_ID, VALID_FANS, fan_table, serialized, write_appsettings
++from .protocol import MODES, fan_table, serialized, write_appsettings
+ 
+ 
+ @dataclass(frozen=True)
+@@ -24,14 +24,10 @@ def _sync_fan(h, fan):
+ 
+ @serialized
+ def set_mode(h, name):
+-    if name not in ALL_MODES:
++    if name not in MODES:
+         return False
+-    if name == "turbo":
+-        mid = 2
+-        commands = ([TURBO_BYTE, 0, 0, 0x19], [0, 0, 0, 0x01])
+-    else:
+-        mid, mbyte, fbyte = MODES[name]
+-        commands = ([mbyte, 0, 0, 0x19], [0, 0, 0, 0x0E], [fbyte, 0, 0, 0x01])
++    mid, mbyte, fbyte = MODES[name]
++    commands = ([mbyte, 0, 0, 0x19], [0, 0, 0, 0x0E], [fbyte, 0, 0, 0x01])
+     ok = all(h.set(0x79, bytes(cmd)) for cmd in commands)
+     if ok:
+         ok = write_appsettings(h, (1, 16, mid), (1, 1, mid)) and _sync_fan(h, "auto")
+@@ -41,13 +37,13 @@ def set_mode(h, name):
+ 
+ @serialized
+ def apply_fan(h, what, mode="ent"):
+-    if blocked_pair(mode, what):
+-        return FanResult(False, "unknown", TURBO_MAX_NOTE)
++    if needs_review(mode, what):
++        return FanResult(False, "unknown", LEGACY_NOTE if mode == "turbo" else TURBO_FAN_NOTE)
+     rejected = FanResult(False, "unknown", "Fan command failed. Current fan mode is unconfirmed.")
+-    if mode not in ALL_MODES or what not in VALID_FANS:
++    if not fan_available(mode, what):
+         return rejected
+     if what == "custom":
+-        if mode not in POWER_ID or not h.set(0x79, bytes([6, 0, 0, 1])):
++        if not h.set(0x79, bytes([6, 0, 0, 1])):
+             return rejected
+         try:
+             accepted = h.ex(fan_table(mode))[0]
+@@ -64,14 +60,12 @@ def apply_fan(h, what, mode="ent"):
+                 return FanResult(False, "auto", msg)
+             return FanResult(False, "unknown", "Custom and Auto both failed. Check cooling in Acer Control Center.")
+     elif what == "noiseless":
+-        if mode != "ent" or not h.set(0x79, bytes([8, 0, 0, 1])):
++        if not h.set(0x79, bytes([8, 0, 0, 1])):
+             return rejected
+     else:
+         val = 1 if what == "max" else 0
+-        if mode in ("perf", "turbo"):
+-            mode_byte = TURBO_BYTE if mode == "turbo" else 0x02
+-            if not h.set(0x79, bytes([mode_byte, 0, 0, 0x19])):
+-                return rejected
++        if mode == "perf" and not h.set(0x79, bytes([MODES[mode][1], 0, 0, 0x19])):
++            return rejected
+         if not h.set(0x79, bytes([val, 0, 0, 1])):
+             return rejected
+     if not _sync_fan(h, what):
+diff --git a/src/nitrozone/backends/windows/hardware.py b/src/nitrozone/backends/windows/hardware.py
+index d2e4faf40b8cadd623b7f35846f613f12ed4720d..999b42793ed1c98016a87f3b8c3a87dcfa177208 100644
+--- a/src/nitrozone/backends/windows/hardware.py
++++ b/src/nitrozone/backends/windows/hardware.py
+@@ -16,7 +16,7 @@ from .protocol import (
+ )
+ from .cooling import set_mode, set_fan as set_fan, apply_fan
+ from .fade import start_fade
+-from nitrozone.modes import blocked_pair, TURBO_MAX_NOTE
++from nitrozone.modes import needs_review, LEGACY_NOTE, fan_available
+ from nitrozone.effects.lid import static_logo
+ from .sensors import status as status
+ 
+@@ -245,8 +245,11 @@ def wait_ready(h, wait=True, stop_event=None):
+ 
+ 
+ def apply_snapshot(h, snap, wait=True, skip_mode=False, stop_event=None, on_cooling=None):
+-    if not skip_mode and blocked_pair(snap.get("mode"), snap.get("fan")):
+-        print(TURBO_MAX_NOTE)
++    mode, fan = snap.get("mode"), snap.get("fan")
++    if needs_review(mode, fan):
++        print(LEGACY_NOTE)
++        return False
++    if not skip_mode and mode and fan not in (None, "default", "unknown") and not fan_available(mode, fan):
+         return False
+     # Never hold the hardware lock while waiting up to 45 seconds for readiness.
+     if not wait_ready(h, wait, stop_event):
+diff --git a/src/nitrozone/backends/windows/protocol.py b/src/nitrozone/backends/windows/protocol.py
+index fe414cd18bc1ab3850f8643e929a0a9035b8d40f..827f4298a8417a0c3eeb4b6d96733fad025cdeac 100644
+--- a/src/nitrozone/backends/windows/protocol.py
++++ b/src/nitrozone/backends/windows/protocol.py
+@@ -23,9 +23,8 @@ _TABLE_PERF = bytes.fromhex(
+ assert len(_TABLE_PERF) == 256
+ POWER_ID = {"ent": 3, "perf": 2}
+ MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x00)}
+-ID_TO_MODE = {4: "quiet", 3: "ent", 2: "perf"}
+-TURBO_BYTE = 0x42
+-ALL_MODES = ["quiet", "ent", "perf", "turbo"]
++ID_TO_MODE = {values[0]: key for key, values in MODES.items()}
++ALL_MODES = list(MODES)
+ VALID_FANS = ("auto", "max", "noiseless", "custom")
+ VALID_FX = ("off", "music_eq", "music_wave", "ambient", "temps", "smooth_wave", "cyberpunk")
+ FX_ALIASES = {"music_bars": "music_eq", "music_pulse": "music_wave"}
+diff --git a/src/nitrozone/core/devices.py b/src/nitrozone/core/devices.py
+index 2b2fedaf0f113a1488254ac9f65a5e5f8a4ff4f2..82d89b5427132872930ebaeb312fcb131025e8d3 100644
+--- a/src/nitrozone/core/devices.py
++++ b/src/nitrozone/core/devices.py
+@@ -35,12 +35,19 @@ class DeviceActions:
+ 
+     @on_worker
+     def set_power_mode(self, mode, notify=True):
++        if mode not in n.ALL_MODES:
++            self._notify()
++            return False
++        recovering = w.needs_review(self._ls().get("mode"), self._ls().get("fan"))
+         if not self.h or not n.set_mode(self.h, mode):
+             if notify:
+                 self.toast.show("Mode Change Failed", "BIOS driver did not respond", "#ff2a6d")
+             self._notify()
+             return False
+         self._ls().update(mode=mode, fan="auto")
++        if recovering:
++            self._hardware_applied = True
++            self.fx_status = "Choose a lighting preset to resume lighting"
+         if hasattr(self, "telemetry"):
+             self.telemetry.invalidate()
+         if notify:
+@@ -53,9 +60,11 @@ class DeviceActions:
+     @on_worker
+     def set_fan_mode(self, fan, notify=True):
+         mode = self._ls().get("mode", "ent")
+-        if w.blocked_pair(mode, fan):
++        if w.needs_review(mode, fan) or w.needs_review(mode, self._ls().get("fan")):
+             self._notify()
+-            return False, w.TURBO_MAX_NOTE
++            return False, w.TURBO_FAN_NOTE if fan in ("turbo", "turbo_fan") else w.LEGACY_NOTE
++        if mode not in n.ALL_MODES or fan not in n.VALID_FANS:
++            return False, "Choose an available power mode and fan setting."
+         if fan == "noiseless" and mode != "ent":
+             return False, "Noiseless fan is only supported in Entertainment mode."
+         if fan == "custom" and mode not in ("ent", "perf"):
+@@ -216,6 +225,9 @@ class DeviceActions:
+ 
+     @on_worker
+     def update_setting(self, key, val):
++        if key in ("ac_mode", "battery_mode") and val not in n.ALL_MODES:
++            self._notify()
++            return False, "Select a supported power mode."
+         if key == "autostart":
+             if self.demo or n.autostart(bool(val), self.dll_path):
+                 self.autostart_on = bool(val)
+diff --git a/src/nitrozone/core/profiles.py b/src/nitrozone/core/profiles.py
+index 550ad8237264830974d376078fea8772f948c354..520ca973407cf8b261fa9d7522609e616ee13b3e 100644
+--- a/src/nitrozone/core/profiles.py
++++ b/src/nitrozone/core/profiles.py
+@@ -23,9 +23,9 @@ class ProfilesMixin:
+             self.toast.show("Profile unavailable", "BIOS driver not connected", "#ff2a6d")
+             return
+         snap = n._sanitize_snapshot(prof)
+-        if w.blocked_pair(snap["mode"], snap["fan"]):
++        if w.needs_review(snap["mode"], snap["fan"]):
+             self._notify()
+-            return False, w.TURBO_MAX_NOTE
++            return False, w.LEGACY_NOTE
+         self._reset_idle_for_manual_led()
+         self._end_fade()
+         if self.fx:
+@@ -64,6 +64,8 @@ class ProfilesMixin:
+     def save_global_profile(self):
+         if not self._check_edit():
+             return False
++        if w.needs_review(self._ls().get("mode"), self._ls().get("fan")):
++            return False, w.LEGACY_NOTE
+         name = self.store.get("active_profile") or self.store["profile_order"][0]
+         self.store["active_profile"] = name
+         snap = json.loads(json.dumps(self._ls()))
+@@ -73,6 +75,21 @@ class ProfilesMixin:
+         self.toast.show(f"Saved: {name}", "Global profile updated", "#00d4ff")
+         self._notify()
+ 
++    @on_worker
++    def repair_turbo_profile(self, name, mode):
++        """Only edit the stored copy. Applying a profile is a separate action."""
++        prof = self.store["profiles"].get(name)
++        if not prof or mode not in n.ALL_MODES or not w.needs_review(prof.get("mode"), prof.get("fan")):
++            return False, "Choose a saved Turbo profile and a valid power mode."
++        self.store["profiles"][name] = {**prof, "mode": mode, "fan": "auto"}
++        try:
++            self._commit_save()
++        except OSError:
++            self.store["profiles"][name] = prof
++            raise
++        self._notify()
++        return True
++
+     @on_worker
+     def rename_global_profile(self, new_name):
+         old = self.store.get("active_profile") or self.store["profile_order"][0]
+diff --git a/src/nitrozone/core/view.py b/src/nitrozone/core/view.py
+index 003a40a7f9b2146a18344da3f6c826590b7d51aa..08a0a9b0e25340b34d8737a1d8c7acf96344395a 100644
+--- a/src/nitrozone/core/view.py
++++ b/src/nitrozone/core/view.py
+@@ -2,7 +2,7 @@
+ 
+ from copy import deepcopy
+ 
+-from nitrozone.modes import blocked_pair
++from nitrozone.modes import needs_review
+ 
+ 
+ def charge_window(store):
+@@ -16,8 +16,8 @@ def charge_window(store):
+ class ViewState:
+     def __init__(self, core):
+         self.store = deepcopy(core.store)
+-        if blocked_pair(self._ls().get("mode"), self._ls().get("fan")):
+-            self._ls()["fan"] = "unknown"
++        if needs_review(self._ls().get("mode"), self._ls().get("fan")):
++            self._ls().update(mode="unknown", fan="unknown")
+         # The picker can preview a drag. A saved profile only sees committed colors.
+         if core._drag_led is not None:
+             self.store["last_state"]["led"] = deepcopy(core._drag_led)
+diff --git a/src/nitrozone/modes.py b/src/nitrozone/modes.py
+index 910a0e90d2e9ddd9e491f556b6ec6c5f8a84b1e3..7042e8784138ca7538ec5c95a9cc4a07292cc3cc 100644
+--- a/src/nitrozone/modes.py
++++ b/src/nitrozone/modes.py
+@@ -1,12 +1,29 @@
++"""Power and fan choices for Acer Nitro AN516-74G1 on Windows."""
++
++POWER_LABELS = {"quiet": "Quiet", "ent": "Entertainment", "perf": "Performance"}
+ MODE_META = {
+     "quiet": ("Quiet Mode", "#22c55e", "#22c55e", "#86efac"),
+     "ent": ("Entertainment Mode", "#00d4ff", "#00d4ff", "#7df9ff"),
+     "perf": ("Performance Mode", "#f59e0b", "#f59e0b", "#fde047"),
+-    "turbo": ("Turbo Mode", "#ff2a6d", "#ff2a6d", "#ff96b4"),
+ }
+ 
+-TURBO_MAX_NOTE = "Maximum fans are unverified in Turbo. Choose Auto or switch to Performance first."
++TURBO_FAN_NOTE = "Use Acer Control Center if it offers Turbo fan. The NitroZone command is unverified."
++LEGACY_NOTE = (
++    "Turbo fan belongs under fan control. Choose a power mode to resume. "
++    "For a saved profile, use Overview > ... > Repair Turbo profile."
++)
++
++
++def needs_review(mode, fan):
++    """Keep old entries intact but never infer a replacement power or fan command."""
++    return mode == "turbo" or fan in ("turbo", "turbo_fan")
+ 
+ 
+-def blocked_pair(mode, fan):
+-    return mode == "turbo" and fan == "max"
++def fan_available(mode, fan):
++    if mode not in POWER_LABELS:
++        return False
++    return (
++        fan in ("auto", "max")
++        or (fan == "custom" and mode in ("ent", "perf"))
++        or (fan == "noiseless" and mode == "ent")
++    )
+diff --git a/src/nitrozone/services/background.py b/src/nitrozone/services/background.py
+index 774fe29670cca1bdb877cfcbe7b84820b8cdd489..5e719017b40a095769f6b1f6649ed3831b53b4d9 100644
+--- a/src/nitrozone/services/background.py
++++ b/src/nitrozone/services/background.py
+@@ -6,7 +6,7 @@ import threading
+ import time
+ 
+ import nitroctl as n
+-from nitrozone.modes import MODE_META, TURBO_MAX_NOTE, blocked_pair
++from nitrozone.modes import MODE_META, LEGACY_NOTE, needs_review
+ from nitrozone.backends.windows.system import on_ac, power_status, kill_control_center, show_requested, CC_CHECK_SECS
+ from nitrozone.services.worker import on_worker
+ from nitrozone.services.power import PowerSwitch
+@@ -39,11 +39,11 @@ class BackgroundMixin:
+         snap = deepcopy(self._ls())
+         auto = self.store["settings"].get("auto_power", False)
+         source = self._source() if auto else None
+-        if source is None and blocked_pair(snap.get("mode"), snap.get("fan")):
++        if needs_review(snap.get("mode"), snap.get("fan")):
+             self._lid_failed = True
+             self.fx_status = "Startup profile paused"
+-            print(TURBO_MAX_NOTE)
+-            self.bridge.notice.emit("Startup profile paused", TURBO_MAX_NOTE)
++            print(LEGACY_NOTE)
++            self.bridge.notice.emit("Startup profile paused", LEGACY_NOTE)
+             self._notify()
+             return
+         if not n.apply_snapshot(
+@@ -156,10 +156,11 @@ class BackgroundMixin:
+ 
+     def _sync_mode(self, mode):
+         ls = self._ls()
+-        if not mode or mode == ls["mode"]:
++        if mode not in MODE_META or mode == ls["mode"]:
+             return
+-        # The OEM ID 2 is shared by Turbo and Performance.
+-        if ls["mode"] == "turbo" and mode == "perf":
++        # An observed mode cannot resolve which fan policy a saved Turbo
++        # profile was meant to use. Require a deliberate selection first.
++        if needs_review(ls["mode"], ls["fan"]):
+             return
+         ls["mode"] = mode
+         if (ls["fan"] == "noiseless" and mode != "ent") or (ls["fan"] == "custom" and mode not in ("ent", "perf")):
+diff --git a/src/nitrozone/storage/state.py b/src/nitrozone/storage/state.py
+index a5800cf43fcf96fa9d41dce2b3ef2abfec46bc68..0fe9ccc3638d879e07ebe1602796a29815ba7fe0 100644
+--- a/src/nitrozone/storage/state.py
++++ b/src/nitrozone/storage/state.py
+@@ -6,6 +6,7 @@ import threading
+ import tempfile
+ from nitrozone.models.an516_74g1 import MAP_KEY, valid_mapping
+ from nitrozone.effects.lid import LID_MODES
++from nitrozone.modes import needs_review
+ from nitrozone.backends.windows.protocol import ALL_MODES, VALID_FANS, POWER_ID, EFFECTS, VALID_FX, FX_ALIASES
+ 
+ # ---------------------------------------------------------------- State, Profiles & RGB Presets
+@@ -158,9 +159,17 @@ def _sanitize_snapshot(snap, fallback=None):
+     fb = fallback or default_snapshot()
+     if not isinstance(snap, dict):
+         return json.loads(json.dumps(fb))
+-    mode = snap.get("mode") if snap.get("mode") in ALL_MODES else fb["mode"]
+-    fan = snap.get("fan") if snap.get("fan") in VALID_FANS else fb["fan"]
+-    if (fan == "custom" and mode not in POWER_ID) or (fan == "noiseless" and mode != "ent"):
++    # Retain legacy Turbo as inert data. Falling back to Entertainment here
++    # would silently apply a different mode when the user starts the app.
++    mode = snap.get("mode")
++    fan = snap.get("fan")
++    if mode != "turbo" and mode not in ALL_MODES:
++        mode = fb["mode"]
++    if fan not in ("turbo", "turbo_fan") and fan not in VALID_FANS:
++        fan = fb["fan"]
++    if not needs_review(mode, fan) and (
++        (fan == "custom" and mode not in POWER_ID) or (fan == "noiseless" and mode != "ent")
++    ):
+         fan = "auto"
+     return {
+         "mode": mode,
+@@ -195,6 +204,9 @@ def load_state(path=None):
+                     cfg["ac_mode"] = s_in["ac_mode"]
+                 if s_in.get("battery_mode") in ALL_MODES:
+                     cfg["battery_mode"] = s_in["battery_mode"]
++                if "turbo" in (s_in.get("ac_mode"), s_in.get("battery_mode")):
++                    # Never run a fallback automation until the user reviews it.
++                    cfg["auto_power"] = False
+                 if "idle_dim_secs" in s_in:
+                     cfg["idle_dim_secs"] = _clamp_int(s_in["idle_dim_secs"], 0, 3600, 0)
+                 elif "idle_dim_mins" in s_in:
+@@ -208,6 +220,10 @@ def load_state(path=None):
+             # Sanitize last_state
+             st["last_state"] = _sanitize_snapshot(saved.get("last_state"), st["last_state"])
+ 
++            last = st["last_state"]
++            if needs_review(last.get("mode"), last.get("fan")):
++                st["settings"]["auto_power"] = False
++
+             # Sanitize global profiles
+             if isinstance(saved.get("profiles"), dict) and saved["profiles"]:
+                 clean_profs = {}
+diff --git a/src/nitrozone/ui/actions.py b/src/nitrozone/ui/actions.py
+index e6fb11d3154fa8fb5169235705356c9151893874..18813fbd46ea3900e087c5affe09e8b7fd4be5eb 100644
+--- a/src/nitrozone/ui/actions.py
++++ b/src/nitrozone/ui/actions.py
+@@ -1,5 +1,6 @@
+ """NitroWindow WindowActionsMixin component."""
+ 
++from nitrozone.modes import POWER_LABELS
+ from PySide6.QtGui import QTextCursor
+ from PySide6.QtWidgets import QInputDialog, QMessageBox
+ 
+@@ -50,6 +51,24 @@ class WindowActionsMixin:
+         if res == QMessageBox.StandardButton.Yes:
+             self.request(self.core.delete_rgb_preset)
+ 
++    def repair_turbo_dialog(self):
++        if not self.legacy_profiles:
++            return
++        name, ok = QInputDialog.getItem(
++            self, "Repair Turbo profile", "Saved profile", self.legacy_profiles, 0, False
++        )
++        if not ok:
++            return
++        options = {f"{label} + Automatic": mode for mode, label in POWER_LABELS.items()}
++        choice, ok = QInputDialog.getItem(
++            self, "Repair Turbo profile",
++            f"Save a replacement in '{name}'. Lighting stays unchanged.\n"
++            "Select the profile separately to apply it.",
++            list(options), 0, False,
++        )
++        if ok and choice in options:
++            self.request(self.core.repair_turbo_profile, name, options[choice])
++
+     def rename_global_dialog(self):
+         cur = self.view.store.get("active_profile", "Daily")
+         txt, ok = QInputDialog.getText(self, "Rename Global Profile", f"New name for '{cur}':", text=cur)
+diff --git a/src/nitrozone/ui/pages/overview.py b/src/nitrozone/ui/pages/overview.py
+index e4973600be99932455cd3a80e2c8ab5339ad931c..e00147d7c965931a1d0689c02af57a266cd8ffd4 100644
+--- a/src/nitrozone/ui/pages/overview.py
++++ b/src/nitrozone/ui/pages/overview.py
+@@ -16,10 +16,9 @@ from ..components.layout import (
+ )
+ from ..components.telemetry import DeviceCard
+ from ..theme import set_accent
+-from nitrozone.modes import blocked_pair, TURBO_MAX_NOTE
++from nitrozone.modes import POWER_LABELS as MODES, TURBO_FAN_NOTE, fan_available, needs_review
+ 
+-MODES = {"quiet": "Quiet", "ent": "Entertainment", "perf": "Performance", "turbo": "Turbo"}
+-FANS = {"auto": "Auto", "max": "Maximum", "noiseless": "Noiseless", "custom": "Custom"}
++FANS = {"auto": "Auto", "max": "Maximum", "noiseless": "Noiseless", "custom": "Custom", "turbo_fan": "Turbo fan"}
+ 
+ 
+ class PaletteStrip(QWidget):
+@@ -83,6 +82,7 @@ class OverviewMixin:
+                 ("Rename profile…", self.rename_global_dialog),
+             ],
+         )
++        self.repair_turbo = self.profile_menu.menu().addAction("Repair Turbo profile…", self.repair_turbo_dialog)
+         self.profile_label = label("Profile")
+         root, layout = page("Overview", self.source_label, self.profile_label, self.profile, self.profile_menu)
+         self.overview_note = label("", "note", wrap=True)
+@@ -125,6 +125,10 @@ class OverviewMixin:
+         self.profile.sync(st["profile_order"], st["active_profile"])
+         self.profile.setEnabled(writable)
+         self.profile_menu.setEnabled(writable)
++        self.legacy_profiles = [
++            name for name, profile in st["profiles"].items() if needs_review(profile["mode"], profile["fan"])
++        ]
++        self.repair_turbo.setVisible(bool(self.legacy_profiles))
+         for widget in (self.profile_label, self.profile, self.profile_menu, self.power_card, self.fan_card):
+             widget.setVisible(self.preview == "win")
+         mode, fan = ls.get("mode"), ls.get("fan")
+@@ -133,17 +137,20 @@ class OverviewMixin:
+             b.setEnabled(writable)
+             set_accent(b, "on" if mode == key else "")
+         for key, b in self.fan_btns.items():
+-            valid = key in ("auto", "max") or mode == "ent" or (mode == "perf" and key == "custom")
+-            b.setEnabled(writable and valid and not blocked_pair(mode, key))
+-            if key == "max":
+-                b.setToolTip(TURBO_MAX_NOTE if blocked_pair(mode, key) else "")
+-            set_accent(b, "on" if fan == key and not blocked_pair(mode, key) else "")
++            valid = fan_available(mode, key)
++            if key == "turbo_fan":
++                b.setVisible(mode == "perf")
++                b.setToolTip(TURBO_FAN_NOTE)
++            if key == "noiseless":
++                b.setVisible(mode != "perf")
++            b.setEnabled(writable and valid)
++            set_accent(b, "on" if valid and fan == key else "")
+         tip = {
+-            "ent": "All fan modes available",
+-            "perf": "Noiseless needs Entertainment",
+-            "turbo": "Auto only · Maximum unverified",
+-        }.get(mode, "Auto or Maximum only")
+-        self.fan_state.setText("Unconfirmed" if fan == "unknown" else tip)
++            "ent": "Noiseless available",
++            "perf": "Turbo fan · Acer only",
++            "quiet": "Auto or Maximum only",
++        }.get(mode, "Select a power mode first")
++        self.fan_state.setText("Unconfirmed" if mode in MODES and fan == "unknown" else tip)
+         led = self.view._led()
+         effect = led["effect"] if led["fx_mode"] == "off" else led["fx_mode"]
+         self.light_summary.setText(
+diff --git a/src/nitrozone/ui/tray.py b/src/nitrozone/ui/tray.py
+index 882b901f0fdef5a954f85a799426648cdf4cb518..4b05f57abf75610025632e39444dbdda70b04b53 100644
+--- a/src/nitrozone/ui/tray.py
++++ b/src/nitrozone/ui/tray.py
+@@ -4,7 +4,7 @@ from PySide6.QtGui import QAction, QActionGroup
+ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+ 
+ from nitrozone.ui import components as w
+-from nitrozone.modes import blocked_pair, TURBO_MAX_NOTE
++from nitrozone.modes import POWER_LABELS, TURBO_FAN_NOTE, fan_available
+ 
+ 
+ class TrayMixin:
+@@ -78,13 +78,8 @@ class TrayMixin:
+ 
+         m.addSeparator()
+         mg = QActionGroup(m)
+-        for lbl, key in (
+-            ("Mode: Quiet", "quiet"),
+-            ("Mode: Entertainment", "ent"),
+-            ("Mode: Performance", "perf"),
+-            ("Mode: Turbo", "turbo"),
+-        ):
+-            a = QAction(lbl, m, checkable=True)
++        for key, label in POWER_LABELS.items():
++            a = QAction(f"Mode: {label}", m, checkable=True)
+             a.setChecked(ls.get("mode") == key)
+             a.triggered.connect(lambda _=False, k=key: self.request(self.core.set_power_mode, k))
+             mg.addAction(a)
+@@ -96,11 +91,13 @@ class TrayMixin:
+             a = QAction(lbl, m, checkable=True)
+             a.setChecked(ls.get("fan") == key)
+             a.triggered.connect(lambda _=False, k=key: self.request(self.core.set_fan_mode, k))
+-            if blocked_pair(ls.get("mode"), key):
+-                a.setToolTip(TURBO_MAX_NOTE)
+-                a.setEnabled(False)
++            a.setEnabled(fan_available(ls.get("mode"), key))
+             fg.addAction(a)
+             m.addAction(a)
++        if ls.get("mode") == "perf":
++            info = m.addAction("Fan: Turbo fan (Acer only)")
++            info.setToolTip(TURBO_FAN_NOTE)
++            info.setEnabled(False)
+ 
+         m.addSeparator()
+         a_led = QAction("LEDs On", m, checkable=True)
+@@ -158,4 +155,5 @@ class TrayMixin:
+             icon = w.make_tray_icon(mode)
+             self.tray.setIcon(icon)
+             self.setWindowIcon(icon)
+-            self.tray.setToolTip(f"NitroZone ({mode.title()})" + (" • DEMO" if self.core.demo else ""))
++            label = POWER_LABELS.get(mode, "Unconfirmed")
++            self.tray.setToolTip(f"NitroZone ({label})" + (" • DEMO" if self.core.demo else ""))
+diff --git a/src/nitrozone/version.py b/src/nitrozone/version.py
+index b32bc07114ee0a067e4dab69c066d8220b585c1d..613a33fa129820042af3858877806b6d8b4957eb 100644
+--- a/src/nitrozone/version.py
++++ b/src/nitrozone/version.py
+@@ -1 +1 @@
+-VERSION = "3.1.1"
++VERSION = "3.1.2"
+diff --git a/tests/test_nitrozone_regressions.py b/tests/test_nitrozone_regressions.py
+index ebfb59e5350042d357c33576b22404dfa303c46d..70db5feee78db6b428c9454b9e056d966126c63f 100644
+--- a/tests/test_nitrozone_regressions.py
++++ b/tests/test_nitrozone_regressions.py
+@@ -29,7 +29,7 @@ def load_core():
+     mocks.update({key: Mock() for key in ("pyaudiowpatch", "PIL", "numpy")})
+     mocks["PySide6.QtCore"].QObject = object
+     mocks["PySide6.QtWidgets"].QMainWindow = object
+-    mocks["nitro_widgets"].MODE_META = {k: (k, "", "", "") for k in ("quiet", "ent", "perf", "turbo")}
++    mocks["nitro_widgets"].MODE_META = {k: (k, "", "", "") for k in ("quiet", "ent", "perf")}
+     module = "nitro_core" if (src / "nitro_core.py").exists() else "nitro_tray"
+     with patch.object(sys, "path", [str(src), *sys.path]), patch.dict(sys.modules, mocks):
+         api = importlib.import_module("nitroctl")
+diff --git a/tests/test_observer.py b/tests/test_observer.py
+index a18195d51b928c3a5b2251d58cb44639c4febe6f..7d7cbe742657758c3b5d44de82c48c4292868c24 100644
+--- a/tests/test_observer.py
++++ b/tests/test_observer.py
+@@ -43,10 +43,18 @@ class Observer(unittest.TestCase):
+ 
+     def test_exact_vendor_model_only(self):
+         self.assertEqual(obs.MODELS, SUPPORTED_MODELS)
+-        for vendor, model in [("Other", "AN516-74G1"), ("Acer", "AN516-74G1-B"), ("", "")]:
++        for vendor, model in [
++            ("Other", "AN516-74G1"),
++            ("Acer", "AN516-74G1-B"),
++            ("", ""),
++        ]:
+             with self.assertRaises(obs.StopStudy):
+-                obs.check_model({"SystemManufacturer": vendor, "SystemProductName": model})
+-        obs.check_model({"SystemManufacturer": "Acer", "SystemProductName": "Nitro AN516-74G1"})
++                obs.check_model(
++                    {"SystemManufacturer": vendor, "SystemProductName": model}
++                )
++        obs.check_model(
++            {"SystemManufacturer": "Acer", "SystemProductName": "Nitro AN516-74G1"}
++        )
+ 
+     def test_unavailable_read_blocks_all_shared_queries(self):
+         for code in (1, -1, 12):
+@@ -64,7 +72,8 @@ class Observer(unittest.TestCase):
+         self.assertTrue(row["gpu_sleep_marker"])
+         self.assertEqual(row["status_26"], "0x20")
+         self.assertEqual(
+-            [c.args[:3] for c in self.lib.ReadAppSettings.call_args_list], list(obs.COOLING.values())
++            [c.args[:3] for c in self.lib.ReadAppSettings.call_args_list],
++            list(obs.COOLING.values()),
+         )
+         self.assertIsNone(row["shared"]["mode_id"])
+         self.assertNotIn("raw", row)
+@@ -79,23 +88,71 @@ class Observer(unittest.TestCase):
+ 
+     def test_no_lighting_data_in_cooling_test(self):
+         self.assertEqual(set(self.reader.sample("fans")["shared"]), set(obs.COOLING))
+-        self.assertEqual(set(self.reader.sample("lid")["shared"]), set(obs.LIGHT) | set(obs.COLORS))
++        self.assertEqual(
++            set(self.reader.sample("lid")["shared"]), set(obs.LIGHT) | set(obs.COLORS)
++        )
+ 
+-    def test_one_cycle_is_one_repeat(self):
++    def test_three_power_modes_with_consistent_automatic_fans(self):
+         report = {"study": "modes", "windows": []}
++        values = ["0x08", "0x02", "0x08", "0x01", "0x08"]
+ 
+         def read(_):
+-            code = "0x20" if len(report["windows"]) == 2 else "0x08"
++            code = values[len(report["windows"]) - 1]
+             return {"status_26": code, "shared": {}, "fan1_rpm": 1200, "fan2_rpm": 1300}
+ 
+         reader = Mock()
+         reader.sample.side_effect = read
+-        prompt = Mock(side_effect=["", "y", "", "y", "d", "", "y"])
+-        obs.collect(report, reader, 1, prompt, Mock(), context)
+-        self.assertEqual(reader.sample.call_count, 15)
+-        self.assertEqual(report["windows"][1]["maximum_option"], "disabled")
+-        self.assertEqual(obs.summarize(report)["candidate_patterns"], {"0x08 -> 0x20 -> 0x08": 1})
+-        report["windows"][1]["samples"][1]["status_26"] = "0x02"
++        obs.collect(report, reader, 1, Mock(side_effect=["", "y"] * 5), Mock(), context)
++        self.assertEqual(reader.sample.call_count, 25)
++        self.assertEqual(
++            [w["requested"] for w in report["windows"]],
++            [
++                m + " / Automatic"
++                for m in (
++                    "Performance",
++                    "Entertainment",
++                    "Performance",
++                    "Quiet",
++                    "Performance",
++                )
++            ],
++        )
++        patterns = {
++            "Entertainment / Automatic | 0x08 -> 0x02 -> 0x08": 1,
++            "Quiet / Automatic | 0x08 -> 0x01 -> 0x08": 1,
++        }
++        self.assertEqual(obs.summarize(report)["candidate_patterns"], patterns)
++        report["windows"][1]["samples"][1]["status_26"] = "0x03"
++        self.assertEqual(len(obs.summarize(report)["candidate_patterns"]), 1)
++        report["windows"][2]["observed"] = "different"
++        self.assertFalse(obs.summarize(report)["candidate_patterns"])
++
++    def test_turbo_is_a_separate_fan_study(self):
++        report = {"study": "turbo", "windows": []}
++        answers = ["wrong", "", "Y", "s", "", "?"]
++        obs.collect(report, self.reader, 1, Mock(side_effect=answers), Mock(), context)
++        self.assertEqual(self.lib.GetDCHU_Data_Buffer.call_count, 10)
++        self.assertEqual(
++            [w["requested"] for w in report["windows"]],
++            [
++                "Performance / Automatic",
++                "Performance / Turbo fan",
++                "Performance / Automatic",
++            ],
++        )
++        self.assertEqual(report["windows"][1]["observed"], "skipped")
++        self.assertFalse(obs.summarize(report)["candidate_patterns"])
++
++    def test_turbo_requires_ac_and_quit_at_verdict_is_incomplete(self):
++        report = {"study": "turbo", "windows": []}
++        with self.assertRaises(obs.StopStudy):
++            obs.collect(report, self.reader, 1, Mock(), Mock(), lambda: {"ac": None})
++        self.lib.GetDCHU_Data_Buffer.assert_not_called()
++        with self.assertRaises(obs.StopStudy):
++            obs.collect(
++                report, self.reader, 1, Mock(side_effect=["", "q"]), Mock(), context
++            )
++        self.assertEqual(report["windows"][0]["observed"], "unconfirmed")
+         self.assertFalse(obs.summarize(report)["candidate_patterns"])
+ 
+     def test_lid_requires_unchanged_keyboard(self):
+@@ -109,7 +166,12 @@ class Observer(unittest.TestCase):
+                 "lid": "0000ff" if len(report["windows"]) == 2 else "ff0000",
+             }
+             shared.update({f"z{i}": "ffffff" for i in range(1, 5)})
+-            return {"status_26": "0x08", "shared": shared, "fan1_rpm": 1100, "fan2_rpm": 1200}
++            return {
++                "status_26": "0x08",
++                "shared": shared,
++                "fan1_rpm": 1100,
++                "fan2_rpm": 1200,
++            }
+ 
+         reader = Mock()
+         reader.sample.side_effect = read
+@@ -141,7 +203,9 @@ class Observer(unittest.TestCase):
+         with (
+             tempfile.TemporaryDirectory() as tmp,
+             contextlib.chdir(tmp),
+-            patch.object(obs, "inventory", return_value=({"model": "AN516-74G1"}, "unused.dll")),
++            patch.object(
++                obs, "inventory", return_value=({"model": "AN516-74G1"}, "unused.dll")
++            ),
+             patch.object(obs, "power", side_effect=context),
+             patch.object(obs, "Reader") as reader,
+             patch.object(obs, "reserve_session") as reserve,
+diff --git a/tests/test_reliability.py b/tests/test_reliability.py
+index 3b8d73d76db6a1c49b4f230e0d9496748e395c7f..ca4c6cf7513cb783ec2561eccf16afdafa237312 100644
+--- a/tests/test_reliability.py
++++ b/tests/test_reliability.py
+@@ -1,4 +1,4 @@
+-"""3.1.1 failure cases. All actions use an in-memory device on the real worker."""
++"""Controller failure cases. All actions use an in-memory device on the real worker."""
+ 
+ import sys
+ import unittest
+@@ -179,6 +179,63 @@ class Reliability(unittest.TestCase):
+         self.assertEqual(c.view.charge_state["what"], "full")
+         self.assertEqual(c.preferred_charge_window(), (50, 90))
+ 
++    def test_legacy_auto_requires_explicit_power_selection(self):
++        c = self.c
++        c._ls().update(mode="turbo", fan="auto")
++        c.store["settings"]["auto_power"] = True
++        c.store["profiles"]["old"] = deepcopy(c._ls())
++        with (
++            patch.object(c.h, "set") as send,
++            patch.object(c.h, "ex") as ex,
++            patch.object(c.h, "appset") as app,
++        ):
++            self.assertFalse(c.set_power_mode("turbo"))
++            self.assertFalse(c.update_setting("ac_mode", "turbo")[0])
++            self.assertFalse(c.apply_global_profile("old")[0])
++            self.assertFalse(c.save_global_profile()[0])
++            c.worker.call(c._startup, _PollState(True))
++            c.worker.call(c._sync_mode, "perf")
++            c.worker.call(c._reapply_after_wake)
++            self.assertEqual(c.view._ls()["mode"], "unknown")
++            self.assertEqual(c._ls()["mode"], "turbo")
++            for fn in (send, ex, app):
++                fn.assert_not_called()
++        self.assertTrue(c.set_power_mode("perf"))
++        self.assertEqual(c.view._ls()["mode"], "perf")
++        self.assertEqual(c.view._ls()["fan"], "auto")
++        self.assertEqual(c.store["profiles"]["old"]["mode"], "turbo")
++        self.assertTrue(c._hardware_applied)
++
++    def test_repair_only_edits_selected_legacy_profile(self):
++        c = self.c
++        c.store["profiles"]["Gaming"].update(mode="turbo", fan="max")
++        expected = deepcopy(c.store)
++        with (
++            patch.object(c.h, "set") as send,
++            patch.object(c.h, "ex") as ex,
++            patch.object(c.h, "appset") as app,
++        ):
++            self.assertFalse(c.repair_turbo_profile("Daily", "perf")[0])
++            self.assertFalse(c.repair_turbo_profile("Gaming", "turbo")[0])
++            with patch.object(c, "_commit_save", side_effect=OSError("disk full")), self.assertRaises(OSError):
++                c.repair_turbo_profile("Gaming", "ent")
++            self.assertEqual(c.store, expected)
++            self.assertTrue(c.repair_turbo_profile("Gaming", "perf"))
++            expected["profiles"]["Gaming"].update(mode="perf", fan="auto")
++            self.assertEqual(c.store, expected)
++            self.assertEqual(c.view.store, expected)
++            for fn in (send, ex, app):
++                fn.assert_not_called()
++
++    def test_unverified_fan_does_not_mutate_valid_selection(self):
++        c = self.c
++        with patch.object(c.h, "set") as send, patch.object(c.h, "appset") as app:
++            self.assertFalse(c.set_fan_mode("turbo_fan")[0])
++            self.assertFalse(c.set_fan_mode("turbo")[0])
++            send.assert_not_called()
++            app.assert_not_called()
++        self.assert_no_commit()
++
+     def test_turbo_max_direct_profile_startup_and_wake(self):
+         c = self.c
+         snap = n.default_snapshot("turbo", "max")
+diff --git a/tests/test_safety.py b/tests/test_safety.py
+index 1aa1a6e6f6f9476ae5b477faeb450b3eb46c9d2a..0a26ffd670c2c05dc5369c88c564e74635c213ed 100644
+--- a/tests/test_safety.py
++++ b/tests/test_safety.py
+@@ -79,17 +79,59 @@ class SafetyTests(unittest.TestCase):
+         self.assertFalse(n.apply_snapshot(h, n.default_snapshot(), wait=False))
+         self.assertEqual([e[0] for e in h.events if e[0] != 'read'], ['set'])
+ 
+-    def test_turbo_auto_preserved_and_unverified_max_blocked(self):
++    def test_only_three_power_modes_and_no_unverified_turbo_writes(self):
+         h = RecordingDriver()
+-        self.assertTrue(n.set_fan(h, 'auto', 'turbo'))
+-        self.assertEqual([e[2] for e in h.events if e[0] == 'set'],
+-                         [bytes([0x42, 0, 0, 0x19]), bytes([0, 0, 0, 1])])
+-        h.events.clear()
+-        self.assertFalse(n.set_fan(h, 'max', 'turbo'))
++        self.assertEqual(set(n.ALL_MODES), {"quiet", "ent", "perf"})
++        self.assertEqual(n.ID_TO_MODE, {2: "perf", 3: "ent", 4: "quiet"})
++        self.assertFalse(n.set_mode(h, "turbo"))
++        for fan in n.VALID_FANS:
++            self.assertFalse(n.set_fan(h, fan, "turbo"))
++        for mode in n.ALL_MODES:
++            for key in ("turbo", "turbo_fan"):
++                self.assertFalse(n.set_fan(h, key, mode))
++                snap = n.default_snapshot(mode, key)
++                for skip in (True, False):
++                    self.assertFalse(n.apply_snapshot(h, snap, wait=False, skip_mode=skip))
+         self.assertEqual(h.events, [])
+ 
++    def test_legacy_turbo_is_preserved_inert_on_disk(self):
++        for field in ("ac_mode", "battery_mode"):
++            state = n.default_state()
++            state["settings"].update(auto_power=True, **{field: "turbo"})
++            state["profiles"]["Gaming"].update(mode="turbo", fan="max")
++            state["last_state"].update(mode="turbo", fan="auto")
++            with tempfile.TemporaryDirectory() as td:
++                path = Path(td) / "state.json"
++                path.write_text(json.dumps(state), encoding="utf-8")
++                loaded = n.load_state(path)
++                self.assertFalse(loaded["settings"]["auto_power"])
++                self.assertIn(loaded["settings"][field], n.ALL_MODES)
++                self.assertEqual(loaded["profiles"]["Gaming"], state["profiles"]["Gaming"])
++                self.assertEqual(loaded["last_state"], state["last_state"])
++                n.save_state(loaded, path)
++                self.assertEqual(n.load_state(path), loaded)
++                h = RecordingDriver()
++                for snap in (loaded["last_state"], loaded["profiles"]["Gaming"]):
++                    self.assertFalse(n.apply_snapshot(h, snap, wait=False))
++                self.assertFalse(h.events)
++
++    def test_automatic_power_paused_for_old_selection_even_with_valid_profile(self):
++        with tempfile.TemporaryDirectory() as td:
++            path = Path(td) / "state.json"
++            state = n.default_state()
++            state["settings"].update(auto_power=True, ac_mode="turbo")
++            path.write_text(json.dumps(state), encoding="utf-8")
++            self.assertFalse(n.load_state(path)["settings"]["auto_power"])
++
++    def test_performance_fans_keep_performance_without_legacy_turbo(self):
++        for fan, value in (("auto", 0), ("max", 1)):
++            h = RecordingDriver()
++            self.assertTrue(n.set_fan(h, fan, "perf"))
++            self.assertEqual([e[2] for e in h.events if e[0] == "set"],
++                             [bytes([2, 0, 0, 0x19]), bytes([value, 0, 0, 1])])
++
+     def test_invalid_mode_fan_combinations(self):
+-        for mode, fan in [('turbo','custom'), ('quiet','custom'), ('perf','noiseless')]:
++        for mode, fan in [('quiet','custom'), ('perf','noiseless')]:
+             h = RecordingDriver()
+             self.assertFalse(n.set_fan(h, fan, mode)); self.assertEqual(h.events, [])
+             snap = n.default_snapshot(mode, fan)

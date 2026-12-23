@@ -23,9 +23,8 @@ _TABLE_PERF = bytes.fromhex(
 assert len(_TABLE_PERF) == 256
 POWER_ID = {"ent": 3, "perf": 2}
 MODES = {"quiet": (4, 0x00, 0x00), "ent": (3, 0x03, 0x00), "perf": (2, 0x02, 0x00)}
-ID_TO_MODE = {4: "quiet", 3: "ent", 2: "perf"}
-TURBO_BYTE = 0x42
-ALL_MODES = ["quiet", "ent", "perf", "turbo"]
+ID_TO_MODE = {values[0]: key for key, values in MODES.items()}
+ALL_MODES = list(MODES)
 VALID_FANS = ("auto", "max", "noiseless", "custom")
 VALID_FX = ("off", "music_eq", "music_wave", "ambient", "temps", "smooth_wave", "cyberpunk")
 FX_ALIASES = {"music_bars": "music_eq", "music_pulse": "music_wave"}
@@ -156,7 +155,7 @@ def write_appsettings(h, *entries):
 
 class Dchu:
     def __init__(self, path):
-        require_supported_hardware()
+        self.identity = require_supported_hardware()
         if struct.calcsize("P") != 8:
             raise RuntimeError("Need 64-bit Python / x64 build (InsydeDCHU.dll is x64)")
         path = os.path.abspath(path)
@@ -207,7 +206,7 @@ class Dchu:
         with LOCK:
             r = self.d.GetDCHU_Data_Buffer(cmd, out)
             if cmd == 0x0C:
-                self.ready = r == 12
+                self.ready = r == 12 and any(out[:27])
         return r, bytes(out)[:64]
 
     def appset(self, group, key, value):
@@ -263,12 +262,16 @@ class Dchu:
 class DryRun(Dchu):
     def __init__(self):
         self.ready = True
-        self._mem = {}
+        self.identity = {"BIOSVersion": "Simulated", "SystemProductName": "AN516-74G1"}
+        self._mem = {(1, 1): b"\x03"}
+        # Simulate device status independently of the shared preference writes.
+        self._dry_power = 3
+        self._dry_fan = 0
         self._last_fx_key = None
         self._last_fx_t = 0.0
 
     def set(self, cmd, data):
-        print(f"[dry] SetDCHU_Data 0x{cmd:02x} {bytes(data).hex(' ')}")
+        self._simulate_set(cmd, data)
         return True
 
     def ex(self, data256, quiet=False):
@@ -277,8 +280,24 @@ class DryRun(Dchu):
             print(f"[dry] SetDCHU_DataEx 4 {data256[: min(n, 40)].hex(' ')}")
         return True, bytes(64)
 
+    def _simulate_set(self, cmd, data):
+        if cmd != 0x79 or len(data) != 4:
+            return
+        if data[3] == 0x19:
+            self._dry_power = {0: 4, 3: 3, 2: 2}.get(data[0], 0)
+        elif data[3] == 1:
+            self._dry_fan = data[0]
+
+    def _dry_code(self):
+        if self._dry_fan:
+            return {1: 0x10, 6: 0x04, 8: 0x40}.get(self._dry_fan, 0)
+        return {2: 0x08, 3: 0x02, 4: 0x80}.get(self._dry_power, 0)
+
     def get_buffer(self, cmd):
-        return cmd, bytes(64)
+        data = bytearray(64)
+        if cmd == 12:
+            data[18], data[26] = 52, self._dry_code()
+        return cmd, bytes(data)
 
     def appset(self, group, key, value):
         data = bytes([value]) if isinstance(value, int) else bytes(value)

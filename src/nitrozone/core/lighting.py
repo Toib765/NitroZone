@@ -1,13 +1,12 @@
 """NitroCore LightingMixin component."""
 
-from nitrozone.services.worker import on_worker
-from nitrozone.effects.lid import static_logo
-
-
 import nitroctl as n
+from nitrozone.services.worker import on_worker
+
+from .light_commit import LightCommitMixin
 
 
-class LightingMixin:
+class LightingMixin(LightCommitMixin):
     def _ensure_fx(self):
         if self.fx:
             return True
@@ -48,7 +47,7 @@ class LightingMixin:
         if not self.worker.owns_thread():
             self.worker.submit(self._on_fx_status, txt, key="fx-status")
             return
-        if self._led().get("fx_mode", "off") == "off":
+        if self._lid_failed or self._fading or self._led().get("fx_mode", "off") == "off":
             return
         self.fx_status = txt
         self.bridge.fx_status.emit(txt)
@@ -60,69 +59,10 @@ class LightingMixin:
             led["brightness"] = int(hw_br)
         self.toast.show(
             f"LEDs: {'ON' if hw_on else 'OFF'}",
-            f"Brightness {led['brightness']}/4 (Fn Key)",
+            f"Brightness {led['brightness']}/4 (external)",
             "#00d4ff" if hw_on else "#94a3b8",
         )
         self.schedule_save()
-        self._notify()
-
-    def _stop_fx_only(self):
-        self._led()["fx_mode"] = "off"
-        if self.fx and self.fx.mode != "off":
-            self.fx.set_mode("off")
-
-    def _apply_hw_led(self, fade=False, update_appset=True):
-        if not self.h:
-            return
-        if update_appset:  # a full write (effect, preset, power, fade) supersedes a pending post-drag commit
-            self._cancel_led_commit()
-        led = self._led()
-        lvl = int(led.get("brightness", 4)) if led.get("on", True) else 0
-        zones = [c.lstrip("#") for c in led["zones"]]
-        logo = static_logo(led).lstrip("#")
-        eff = led.get("effect", "static")
-        sp = int(led.get("speed", 3))
-        wb = bool(led.get("white_balance", True))
-
-        prev = self._last_led_sent
-        use_fade = fade and bool(led.get("smooth_fade", True))
-        self._fading = use_fade
-        if use_fade:
-            n.smooth_fade_led(
-                self.h,
-                prev["zones"],
-                prev["logo"],
-                prev["level"],
-                zones,
-                logo,
-                lvl,
-                effect=eff,
-                speed=sp,
-                white_balance=wb,
-                update_appset=update_appset,
-                worker=self.worker,
-                on_error=self._fade_error,
-                on_done=self._end_fade,
-            )
-        else:
-            if not n.send_led(self.h, eff, sp, lvl, zones, logo, white_balance=wb, update_appset=update_appset):
-                self._lid_failed = True
-                self.fx_status = "Lighting write failed / possibly partial"
-                return False
-
-        self._lid_failed = False
-        self._last_led_sent = {"zones": list(zones), "logo": logo, "level": lvl}
-        self.fx_status = "LEDs Off" if lvl == 0 else f"Hardware: {eff.title()}"
-
-    def _end_fade(self):
-        self._fading = False
-        if hasattr(self, "worker"):
-            self._sync_lid_timer()
-
-    def _fade_error(self):
-        self._lid_failed = True
-        self._end_fade()
-        self.fx_status = "Lighting write failed"
         self._notify()
 
     def _reset_idle_for_manual_led(self):
@@ -134,8 +74,8 @@ class LightingMixin:
     @on_worker
     def set_led_colors(self, zones, logo, smooth=False, lid_only=False):
         self._reset_idle_for_manual_led()
-        led = self._led()
-        was_on = led.get("on", True)
+        led = self._edit_light()
+        was_on = led["on"]
         if lid_only:
             if led.get("lid_mode") in ("off", "spectrum") or (
                 led["fx_mode"] != "off" and led.get("lid_mode", "follow") == "follow"
@@ -143,176 +83,129 @@ class LightingMixin:
                 led["lid_mode"] = "solid"
             if led["fx_mode"] != "off" and was_on:
                 led["logo"] = logo.lstrip("#").lower()
+                self._ls()["led"] = led
                 self.schedule_save()
                 self._notify()
                 return
             zones = led["zones"]
-        led["zones"] = [c.lstrip("#").lower() for c in zones]
-        led["logo"] = logo.lstrip("#").lower()
-        led["on"] = True
-        if led["brightness"] == 0:
-            led["brightness"] = 4
-        if led.get("fx_mode", "off") != "off":
-            self._stop_fx_only()
-        # Drag tick (smooth=False): send just the frame; AppSettings are written once when the drag settles
-        # (the picker's drag paths never send a final smooth=True commit, so a debounced commit does it).
-        # If the LEDs were off, the very first tick must also write the 'on' flag, otherwise the Fn-sync poll reads
-        # the stale 0 mid-drag, flips the UI back to OFF and the debounced commit aborts.
-        commit_now = smooth or not was_on
-        self._apply_hw_led(fade=smooth, update_appset=commit_now)
-        if commit_now:
-            self._cancel_led_commit()
-        else:
-            self._schedule_led_commit()
-        self.schedule_save()
-        self._notify()
-
-    def _schedule_led_commit(self):
-        self._led_pending = True
-        self.worker.submit(self._commit_led_appset, key="led-commit", delay=0.5)
-
-    def _cancel_led_commit(self):
-        self._led_pending = False
-        self.worker.cancel("led-commit")
-
-    def _commit_led_appset(self):
-        self._led_pending = False
-        led = self._led()
-        if not self.h or self._idle_dimmed or not led.get("on", True) or led.get("fx_mode", "off") != "off":
-            return
-        self._apply_hw_led(fade=False, update_appset=True)
+        led.update(
+            zones=[c.lstrip("#").lower() for c in zones],
+            logo=logo.lstrip("#").lower(),
+            on=True,
+            brightness=led["brightness"] or 4,
+            fx_mode="off",
+        )
+        # The first frame after power-on must sync the OEM on flag immediately.
+        return self._send_light(led, fade=smooth, preview=not smooth and was_on)
 
     @on_worker
     def set_hw_effect(self, eff):
         self._reset_idle_for_manual_led()
-        led = self._led()
-        led["effect"] = eff
-        led["on"] = True
-        if led["brightness"] == 0:
-            led["brightness"] = 4
-        self._stop_fx_only()
-        self._apply_hw_led(fade=(eff == "static"))
-        self.schedule_save()
-        self._notify()
+        led = self._edit_light()
+        led.update(effect=eff, on=True, brightness=led["brightness"] or 4, fx_mode="off")
+        return self._send_light(led, fade=eff == "static")
 
     @on_worker
-    def set_live_fx(self, mode, notify=False):
+    def set_live_fx(self, mode, notify=False, *, target=None):
         self._reset_idle_for_manual_led()
-        led = self._led()
+        led = target if target is not None else self._edit_light()
         if mode == "off":
-            self._stop_fx_only()
-            self._apply_hw_led(fade=True)
+            led["fx_mode"] = "off"
+            toast = ("Live FX Stopped", f"Restored {led['effect'].title()}", "#00d4ff")
+            return self._send_light(led, fade=True, toast=toast if notify else None)
+        self._end_fade()
+        if not self.h or not self.h.ready or not self._ensure_fx():
+            return self._lighting_failed("Live FX unavailable")
+        brightness = int(led["brightness"]) or 4
+        try:
+            ok = n.write_appsettings(self.h, (2, 80, 1), (2, 35, brightness))
+        except OSError:
+            ok = False
+        if not ok:
+            if self.fx.mode != "off":
+                self.fx.set_mode("off")
+            return self._lighting_failed("Live FX settings sync failed")
+        led.update(on=True, brightness=brightness, fx_mode=mode)
+        self.fx.brightness = brightness
+        self.fx.white_balance = bool(led["white_balance"])
+        self.fx.sens = float(led["sens"])
+        self.fx.fps = int(led["fx_fps"])
+        self._lid_failed = False
+        if self.fx.mode != mode or self.fx.paused_by_fn:
+            self.fx.set_mode(mode)
+        else:
+            self.h.reset_fx_cache()
+        self.fx_status = f"Live FX: {mode.replace('_', ' ').title()} ({self.fx.fps} FPS)"
+        # A preset publishes both its name and its settings in the caller.
+        if target is None:
+            self._ls()["led"] = led
             if notify:
-                self.toast.show("Live FX Stopped", f"Restored {led['effect'].title()}", "#00d4ff")
+                self.toast.show(
+                    f"Live FX: {mode.replace('_', ' ').title()}", f"Smoothness {self.fx.fps} FPS", "#ff2a6d"
+                )
             self.schedule_save()
             self._notify()
-            return
-        if not self._ensure_fx():
-            return
-        n.cancel_fade()
-        self._end_fade()
-        self._cancel_led_commit()
-        brightness = int(led["brightness"]) or 4
-        if not self.h or not n.write_appsettings(self.h, (2, 80, 1), (2, 35, brightness)):
-            self.fx_status = "Live FX settings sync failed"
-            self._notify()
-            return
-        led["on"] = True
-        led["brightness"] = brightness
-        led["fx_mode"] = mode
-        self.fx.brightness = int(led["brightness"])
-        self.fx.white_balance = bool(led.get("white_balance", True))
-        self.fx.sens = float(led.get("sens", 1.5))
-        self.fx.fps = int(led.get("fx_fps", 10))
-        self.fx.set_mode(mode)
-        self.fx_status = f"Live FX: {mode.replace('_', ' ').title()} ({self.fx.fps} FPS)"
-        if notify:
-            self.toast.show(f"Live FX: {mode.replace('_', ' ').title()}", f"Smoothness {self.fx.fps} FPS", "#ff2a6d")
-        self.schedule_save()
-        self._notify()
+        return True
 
     @on_worker
     def toggle_led_power(self, force_state=None, notify=True):
         self._reset_idle_for_manual_led()
-        led = self._led()
-        target = (not led["on"]) if force_state is None else bool(force_state)
-        led["on"] = target
-        if not target:
-            if self.fx and self.fx.mode != "off":
-                self.fx.set_mode("off")
-            self._apply_hw_led(fade=True)
-        else:
-            if led["brightness"] == 0:
-                led["brightness"] = 4
-            if led.get("fx_mode", "off") != "off" and self._ensure_fx():
-                if not self.h or not n.write_appsettings(self.h, (2, 80, 1), (2, 35, int(led["brightness"]))):
-                    led["on"] = False
-                    self.fx_status = "Live FX settings sync failed"
-                    self._notify()
-                    return
-                self.fx.brightness = int(led["brightness"])
-                self.fx.white_balance = bool(led.get("white_balance", True))
-                self.fx.fps = int(led.get("fx_fps", 10))
-                self.fx.set_mode(led["fx_mode"])
-                self.fx_status = f"Live FX: {led['fx_mode'].replace('_', ' ').title()} ({self.fx.fps} FPS)"
-            else:
-                self._apply_hw_led(fade=True)
-        if notify:
-            self.toast.show(
-                f"LEDs: {'ON' if target else 'OFF'}", "Keyboard & Back Logo", "#22c55e" if target else "#94a3b8"
-            )
-        self.schedule_save()
-        self._notify()
+        led = self._edit_light()
+        enabled = (not led["on"]) if force_state is None else bool(force_state)
+        led["on"] = enabled
+        if enabled:
+            led["brightness"] = led["brightness"] or 4
+            if led["fx_mode"] != "off":
+                return self.set_live_fx(led["fx_mode"], notify=notify)
+        toast = (
+            f"LEDs: {'ON' if enabled else 'OFF'}",
+            "Keyboard & Back Logo",
+            "#22c55e" if enabled else "#94a3b8",
+        )
+        return self._send_light(led, fade=True, toast=toast if notify else None)
 
     @on_worker
     def update_led_param(self, key, val):
-        led = self._led()
+        led = self._edit_light()
         if key == "brightness":
             self._reset_idle_for_manual_led()
             br = max(0, min(4, int(val)))
-            led["brightness"] = br
-            led["on"] = br > 0
-            if self.fx:
-                self.fx.brightness = br
-                self.h.reset_fx_cache()
-            if led.get("fx_mode", "off") != "off":
-                if br == 0:
-                    if self.fx:
-                        self.fx.set_mode("off")
-                    self._apply_hw_led(fade=False)
-                else:
-                    if not self.h or not n.write_appsettings(self.h, (2, 80, 1), (2, 35, br)):
-                        self.fx_status = "Live FX settings sync failed"
-                        self._notify()
-                        return
-                    if self.fx and self.fx.mode == "off":
-                        self.fx.set_mode(led["fx_mode"])
+            led.update(brightness=br, on=br > 0)
+            if led["fx_mode"] != "off" and br:
+                if not self.set_live_fx(led["fx_mode"], target=led):
+                    return False
             else:
-                self._apply_hw_led(fade=False)
-        elif key == "speed":
-            led["speed"] = max(1, min(4, int(val)))
-            if led.get("fx_mode", "off") == "off" and led["on"] and not self._idle_dimmed:
-                self._apply_hw_led(fade=False)
-        elif key == "white_balance":
-            led["white_balance"] = bool(val)
-            if self.fx:
-                self.fx.white_balance = bool(val)
+                return self._send_light(led)
+        elif key in ("speed", "white_balance"):
+            led[key] = max(1, min(4, int(val))) if key == "speed" else bool(val)
+            if led["fx_mode"] == "off" and led["on"] and not self._idle_dimmed:
+                return self._send_light(led)
+            if key == "white_balance" and self.fx:
+                self.fx.white_balance = led[key]
                 self.h.reset_fx_cache()
-            if led.get("fx_mode", "off") == "off" and led["on"] and not self._idle_dimmed:
-                self._apply_hw_led(fade=False)
         elif key == "smooth_fade":
-            led["smooth_fade"] = bool(val)
+            led[key] = bool(val)
         elif key == "fx_fps":
-            fps = max(4, min(15, int(val)))
-            led["fx_fps"] = fps
+            led[key] = max(4, min(15, int(val)))
             if self.fx:
-                self.fx.fps = fps
+                self.fx.fps = led[key]
                 if self.fx.mode != "off":
-                    self.fx_status = f"Live FX: {self.fx.mode.replace('_', ' ').title()} ({fps} FPS)"
+                    self.fx_status = f"Live FX: {self.fx.mode.replace('_', ' ').title()} ({self.fx.fps} FPS)"
                     self.bridge.fx_status.emit(self.fx_status)
         elif key == "sens":
-            led["sens"] = round(float(val), 2)
+            led[key] = round(float(val), 2)
             if self.fx:
                 self.fx.sens = float(val)
+        else:
+            return False
+        # Local preferences must never promote an uncommitted drag to last_state.
+        if key == "brightness":
+            self._ls()["led"] = led
+        else:
+            self._led()[key] = led[key]
+            for pending in (self._drag_led, self._fade_target):
+                if pending is not None:
+                    pending[key] = led[key]
         self.schedule_save()
         self._notify()
+        return True

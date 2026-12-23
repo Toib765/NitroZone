@@ -5,14 +5,19 @@ Start with `src/nitro_tray.py`. The paths below are relative to `src/nitrozone/`
 | Component | Files | Responsibility |
 | --- | --- | --- |
 | Application | `core/controller.py`, `core/view.py` | Create the selected device, own the session and publish detached UI state. |
-| Device actions | `core/devices.py`, `core/graphics.py` | Power, fans, charging, MUX, refresh, keyboard, camera and app settings. |
+| Power and fan choices | `modes.py` | Three mode labels, supported fan settings and handling of legacy Turbo profiles. |
+| Cooling | `core/cooling.py`, `backends/windows/cooling_state.py`, `backends/windows/cooling.py` | Separate live readings from saved preferences, decode captured combinations, verify serialized requests. |
+| Diagnostics | `ui/pages/diagnostics.py`, `backends/windows/battery_info.py` | Show raw cooling evidence and request battery data from Windows on demand. |
+| Device actions | `core/devices.py`, `core/graphics.py` | Charging, MUX, refresh and app settings. |
+| Acer switches | `core/switches.py` | Read switch groups independently and check keyboard, camera and refresh saver changes. |
 | Profiles | `core/profiles.py`, `storage/state.py` | Apply and edit profiles, validate settings, create a backup and atomically replace state. |
-| Lighting | `core/lighting.py` | Coordinate LED edits, presets, dimming and Live FX. |
+| Lighting | `core/lighting.py`, `core/light_commit.py` | Coordinate LED edits, serialize transitions, check the final frame and publish accepted changes. |
+| Evidence | `../nitro_observe.py` | Standalone Windows observer. Uses only two fixed OEM read entry points in guided studies. |
 | Device queue | `services/worker.py` | Serialize tasks, replace stale keyed work, deliver the latest frame and cancel pending writes on exit. |
-| Automation | `services/background.py`, `services/power.py`, `ui/resume.py` | Probe readiness, monitor power and keyboard state, handle Windows resume notifications. |
+| Automation | `services/background.py`, `services/power.py`, `services/resume.py`, `ui/resume.py` | Probe readiness, monitor power and keyboard state, handle Windows resume notifications. |
 | Telemetry | `backends/windows/sensors.py`, `services/telemetry.py` | Decode OEM bytes and share fresh readings with the UI and FX. |
 | Windows transport | `backends/windows/compat.py`, `protocol.py` | Restrict device access, resolve the DLL, encode packets and check return codes. |
-| Hardware commands | `backends/windows/cooling.py`, `hardware.py`, `fade.py` | Fan transactions, profile writes, charge controls, device switches and timed lighting frames. |
+| Hardware commands | `backends/windows/hardware.py`, `fade.py` | Profile writes, charge controls, device switches and timed lighting frames. |
 | Windows features | `backends/windows/display.py`, `keyboard.py`, `startup.py`, `system.py`, `toast.py` | Platform-specific display, input, login, process management and notification code. |
 | Simulation | `backends/demo.py`, `core/controller.py` | In-memory device, synthetic sensor readings and demo-only Nitro Wave preset. |
 | Effects | `effects/engine.py`, `audio.py`, `colors.py` | Generate animation frames, WASAPI audio effects and color conversions. |

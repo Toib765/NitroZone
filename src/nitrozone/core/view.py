@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from nitrozone.modes import needs_review
+
 
 def charge_window(store):
     cfg = store["settings"]
@@ -14,6 +16,17 @@ def charge_window(store):
 class ViewState:
     def __init__(self, core):
         self.store = deepcopy(core.store)
+        self.cooling = core.cooling
+        self.last_check = core.last_check
+        self.external_cooling = core.external_cooling
+        self.bios = (getattr(core.h, "identity", {}) or {}).get("BIOSVersion") or "Unknown"
+        if needs_review(self._ls().get("mode"), self._ls().get("fan")):
+            self._ls().update(mode="unknown", fan="unknown")
+        else:
+            self._ls().update(mode=self.cooling.mode, fan=self.cooling.fan)
+        # The picker can preview a drag. A saved profile only sees committed colors.
+        if core._drag_led is not None:
+            self.store["last_state"]["led"] = deepcopy(core._drag_led)
         self.calibration_id = core.calibration_id
         self.connected = bool(core.h and core.h.ready)
         self.connection_error = core.connection_error

@@ -49,6 +49,7 @@ QPushButton#primary:pressed { background: #39bede; }
 QPushButton#mini { padding: 0; }
 QPushButton::menu-indicator { image: none; width: 0px; }
 QPushButton:disabled, QPushButton#segment:disabled, QComboBox:disabled, QLineEdit:disabled { color: #647180; }
+QPushButton#segment[accent="on"]:disabled { color: #9dd9e6; }
 QPushButton#primary:disabled { background: #243440; color: #85929f; border-color: #344552; }
 QPushButton:focus, QPushButton#nav:focus, QPushButton#segment:focus, QComboBox:focus, QLineEdit:focus, QSpinBox:focus { border-color: #51c5e5; }
 QComboBox { background: #1a2029; padding-right: 3px; min-height: 20px; }

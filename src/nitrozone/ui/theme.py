@@ -44,5 +44,5 @@ def apply_dark_titlebar(window):
 
 
 def make_tray_icon(mode="ent"):
-    color = MODE_META.get(mode, MODE_META["ent"])[2]
+    color = MODE_META[mode][2] if mode in MODE_META else "#9aa7b8"
     return icon("N", color, 32)

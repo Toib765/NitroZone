@@ -6,6 +6,7 @@ import threading
 import tempfile
 from nitrozone.models.an516_74g1 import MAP_KEY, valid_mapping
 from nitrozone.effects.lid import LID_MODES
+from nitrozone.modes import needs_review
 from nitrozone.backends.windows.protocol import ALL_MODES, VALID_FANS, POWER_ID, EFFECTS, VALID_FX, FX_ALIASES
 
 # ---------------------------------------------------------------- State, Profiles & RGB Presets
@@ -158,9 +159,17 @@ def _sanitize_snapshot(snap, fallback=None):
     fb = fallback or default_snapshot()
     if not isinstance(snap, dict):
         return json.loads(json.dumps(fb))
-    mode = snap.get("mode") if snap.get("mode") in ALL_MODES else fb["mode"]
-    fan = snap.get("fan") if snap.get("fan") in VALID_FANS else fb["fan"]
-    if (fan == "custom" and mode not in POWER_ID) or (fan == "noiseless" and mode != "ent"):
+    # Retain legacy Turbo as inert data. Falling back to Entertainment here
+    # would silently apply a different mode when the user starts the app.
+    mode = snap.get("mode")
+    fan = snap.get("fan")
+    if mode != "turbo" and mode not in ALL_MODES:
+        mode = fb["mode"]
+    if fan not in ("turbo", "turbo_fan") and fan not in VALID_FANS:
+        fan = fb["fan"]
+    if not needs_review(mode, fan) and (
+        (fan == "custom" and mode not in POWER_ID) or (fan == "noiseless" and mode != "ent")
+    ):
         fan = "auto"
     return {
         "mode": mode,
@@ -195,6 +204,9 @@ def load_state(path=None):
                     cfg["ac_mode"] = s_in["ac_mode"]
                 if s_in.get("battery_mode") in ALL_MODES:
                     cfg["battery_mode"] = s_in["battery_mode"]
+                if "turbo" in (s_in.get("ac_mode"), s_in.get("battery_mode")):
+                    # Never run a fallback automation until the user reviews it.
+                    cfg["auto_power"] = False
                 if "idle_dim_secs" in s_in:
                     cfg["idle_dim_secs"] = _clamp_int(s_in["idle_dim_secs"], 0, 3600, 0)
                 elif "idle_dim_mins" in s_in:
@@ -207,6 +219,10 @@ def load_state(path=None):
 
             # Sanitize last_state
             st["last_state"] = _sanitize_snapshot(saved.get("last_state"), st["last_state"])
+
+            last = st["last_state"]
+            if needs_review(last.get("mode"), last.get("fan")):
+                st["settings"]["auto_power"] = False
 
             # Sanitize global profiles
             if isinstance(saved.get("profiles"), dict) and saved["profiles"]:

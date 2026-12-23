@@ -19,7 +19,6 @@ from nitrozone.backends.windows.protocol import (
     resource_dir,
     EFFECTS,
     EFFECT_UI,
-    TURBO_BYTE,
     ZONE_KEYS,
     LOGO_KEY,
     WB_SCALE,
@@ -32,6 +31,7 @@ from nitrozone.backends.windows.protocol import (
     bright_byte,
     led_block,
 )
+from nitrozone.backends.windows.cooling import apply_mode
 from nitrozone.backends.windows.hardware import (
     set_mode,
     set_fan,

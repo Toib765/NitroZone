@@ -64,7 +64,10 @@ class CalibrationMixin:
             self._reset_idle_for_manual_led()
             # Finish an outstanding *user* color edit first. No test color ever
             # enters the store, the fade destination or OEM shared settings.
-            if (self._led_pending or self._fading) and self._apply_hw_led() is False:
+            if self._fading:
+                self.bridge.notice.emit("Calibration", "Let the lighting fade finish first.")
+                return False
+            if self._led_pending and not self._commit_led_appset():
                 self._notify()
                 return False
             self._previous_light_status = self.fx_status

@@ -1,16 +1,30 @@
-# NitroZone 3.1.0
+# NitroZone 3.1.4
 
-NitroZone is a native Python and PySide6 control center for the Acer Nitro AN516-74G1. Version 3.1.0 adds a guided keyboard zone test and independent software effects for the lid. Existing profiles and colors load with the lid set to Follow. The previous version's tray and window icons stay unchanged.
+A Windows x64 control center for the **Acer Nitro AN516-74G1**.
 
-![Power-mode colors for Quiet, Entertainment, Performance and Turbo](docs/tray.png)
+## Stability changes in 3.1.4
 
-![NitroZone Overview with simulated readings](docs/overview.png)
+- A repeated mode or fan click checks fresh device and Acer readings. When the selection is already active, it leaves hardware, shared settings and saved preferences alone. Selecting a profile still applies its own fan policy.
+- With automatic AC switching enabled, wake waits for two matching power readings. A source change uses the new rule once. If Windows cannot confirm the source, NitroZone skips saved cooling and continues monitoring.
+- Keyboard changes preserve the other two switches. If a switch is unavailable, reopen **System** or **Battery** to read it again. The readback checks Acer's shared settings. You can verify the physical result separately.
+- Minimizing uses the tray polling interval of five seconds. Restoring refreshes the readings. Temperature RGB still gets one reading per second. The Windows battery report stays available when the Acer driver reconnects.
+
+## Existing controls
+
+- Hardware lighting changes commit after the final accepted frame and successful OEM settings sync. A partial result leaves the previous saved choice in place and displays a warning.
+- Each accepted manual charge command gets one readback. A mismatch shows the returned setting. Missing or malformed data shows **Unconfirmed**. Use the circular arrow to refresh.
+- Quiet, Entertainment and Performance are the three power modes. Overview and the tray follow the live fan setting, including changes made outside NitroZone. They use the device status and Acer’s shared settings. If the readings disagree, fan control pauses and shows **Unconfirmed**.
+- **Turbo fan** is a read-only fan choice under Performance. Use Acer to return to **Automatic** before changing cooling in NitroZone. **Custom** identifies the active policy only. NitroZone cannot read the actual curve points.
+- **Diagnostics** shows the current mode, fan setting, RPM, raw readings and last cooling request. **Read battery** estimates health from full and design capacities, even without a cycle counter. If WMI lacks the pair, NitroZone tries a temporary Windows battery report. Run `python -I .\scripts\check_battery.py` from this folder for a read-only check without launching the app.
+- Old Turbo profiles stay on disk. Use **Overview → … → Repair Turbo profile** to choose a replacement power mode with Automatic fans. This keeps the profile's lighting and saves the change without applying it. Select the repaired profile separately to use it.
+- When the last active state contains Turbo, startup restoration pauses until you select a valid power mode or profile. If that state or an AC or battery rule used Turbo, review both choices under **Battery** before enabling automatic switching again.
+- For a read-only Windows investigation, use [the evidence guide](docs/WINDOWS-EVIDENCE.md). Normal hardware startup can still apply saved settings. Use the separate observer when comparing Acer Control Center.
 
 [Lighting](docs/lighting.png) · [Battery](docs/battery.png) · [System with discrete graphics active](docs/system.png)
 
 ## Try it without building
 
-Extract the ZIP, open PowerShell in the folder that contains `build.bat`, and use your existing Python 3.12 installation. The simulator requires only PySide6 Essentials. A full PySide6 installation already includes it.
+Open PowerShell in the folder that contains `build.bat`, and use your existing Python 3.12 installation. The simulator requires only PySide6 Essentials. A full PySide6 installation already includes it.
 
 ```powershell
 python -m pip install PySide6-Essentials
@@ -89,7 +103,7 @@ On **Lighting**, click a dot or its label to select **Off**, **1**, **2**, **3**
 
 Open **System** in the Windows demo and choose **Switch to Discrete GPU only**. Select **Confirm switch**, then **Simulate restart**. The current mode now reads **Discrete GPU only** and the only switch offered is **Switch to MSHybrid**. Neither action restarts Windows. You can test cancellation and both directions in this session.
 
-Use the top-right selector in the demo to see a read-only CachyOS preview or simulate an offline driver. These views share the same in-memory Windows simulator. They do not implement Linux hardware access.
+The demo selector has two choices, Windows and Offline. The offline view shows how the dashboard behaves when a driver disconnects.
 
 ### Navigate the new interface
 
@@ -99,12 +113,13 @@ Use the top-right selector in the demo to see a read-only CachyOS preview or sim
 | **Lighting** · Ctrl+2 | Click a key or the lid. Ctrl-click to group zones. Choose a swatch or open **Custom color** for HSV, hex and RGB. Manage independent presets from the three-dot menu. Select a hardware effect or Live FX. |
 | **Battery** · Ctrl+3 | Check the battery level, set a manual charge window and configure automatic AC and battery power modes. The circular arrow reads the stored charge limit. |
 | **System** · Ctrl+4 | Change graphics routing, refresh rate, keyboard locks, camera and app behavior. The active GPU mode is shown as a label. Only the alternative can be selected. |
+| **Diagnostics** · Ctrl+5 | Compare device and Acer readings. Refresh cooling or request a battery report without changing a setting. |
 
 The activity log opens from the lower left. Try a manual limit in the demo, switch profiles, and check that the limit stays unchanged.
 
 ## Run the tests
 
-Double-click **run_tests.bat** or run these commands. The first command runs all 63 standard-library tests. The second is a shortcut to the original 12 regression checks.
+Double-click **run_tests.bat** or run these commands. The first command runs all 110 standard-library tests. The second is a shortcut to the original 12 regression checks.
 
 ```powershell
 python -m unittest discover -s tests -v -b
@@ -119,11 +134,23 @@ python scripts\check_demo.py
 
 See [validation notes](docs/VALIDATION.md) for test coverage, capture analysis and the remaining Windows checks. The [component guide](docs/COMPONENTS.md) identifies which files to edit.
 
+## Apply the Git patch from 3.1.3 with the battery fix
+
+Use the 3.1.3 source that includes `scripts/check_battery.py`. Open PowerShell beside `build.bat`. Quit the running app and keep your working installation. If the check fails, stop and check the source version and local edits.
+
+```powershell
+$patch = "$HOME\Downloads\NitroZone-3.1.3-to-3.1.4.patch"
+git -c core.whitespace=cr-at-eol apply --check $patch
+if ($LASTEXITCODE -eq 0) { git -c core.whitespace=cr-at-eol apply $patch }
+```
+
+Run the tests and demo before building. To undo this source change on an otherwise untouched tree, check with `git apply --reverse --check $patch` and then run `git apply --reverse $patch` only if the check succeeds.
+
 ## Upgrade from an earlier version
 
 1. Choose **Quit** from the old NitroZone tray menu to let it save. Keep the old working copy until you have checked the new version.
-2. Extract this release into a fresh folder. Use the demo first.
-3. Hardware mode reads the same `%APPDATA%\nitro\state.json` as the earlier version. If this file exists, NitroZone makes a one-time copy named `state.before-3.1.0.json` in the same directory before loading it. An existing backup is left untouched.
+2. Work in a separate source folder or a clean Git branch. Run the tests and demo first. Applying a source patch does not replace an installed executable.
+3. Hardware mode reads the same `%APPDATA%\nitro\state.json` as the earlier version. If this file exists, NitroZone makes a one-time copy named `state.before-3.1.4.json` in the same directory before loading it. An existing backup is left untouched.
 4. If you need to revert, exit NitroZone, preserve your current settings file separately, and copy the backup back to `state.json` before starting the old version.
 
 Global profile names and order, independent RGB presets, lighting parameters, automation preferences and preferred charge thresholds use the existing schema. A manual charge limit stays separate from startup, wake and profile writes.
@@ -153,8 +180,8 @@ The optional `--minimized` flag starts the hardware app in the tray. A second ha
 
 | Area | Behavior |
 | --- | --- |
-| Power | Quiet, Entertainment, Performance and Turbo. Power changes select Auto fans. |
-| Cooling | Auto and Maximum. Noiseless requires Entertainment. Built-in Custom curves require Entertainment or Performance. A failed custom table triggers one Auto recovery attempt. Check the OEM controls if the fan state is unconfirmed. |
+| Power | Quiet, Entertainment and Performance. Changing modes selects Auto fans. Selecting the active mode again preserves the current fan setting. |
+| Cooling | Auto and Maximum are separate from Turbo fan. Only use Turbo fan in Acer if selectable. Noiseless requires Entertainment. Built-in Custom curves require Entertainment or Performance. After a rejected table, one Auto recovery is allowed only if the device still reports Custom and the power mode is unchanged. Check the OEM controls if the fan state is unconfirmed. |
 | Sensors | CPU and GPU temperatures, GPU sleep indication, fan speeds and duty readings. The dashboard and temperature lighting share readings. |
 | Battery | Apply a manual charge window or select Full Charge. The start value must be below the stop value. |
 | Graphics | Windows refresh rates and the MSHybrid or discrete GPU switch. Windows display adapters provide an estimate of GPU routing. Unknown mode blocks switching. The worker checks the estimate again before writing. A successful change blocks further requests for this app session. Restart Windows manually when ready. |
@@ -162,13 +189,13 @@ The optional `--minimized` flag starts the hardware app in the tray. A second ha
 | Live FX | Music EQ, Music Wave, Ambilight, Temperature, Smooth Wave and Cyberpunk. Ambilight uses Windows screen capture and is capped at six frames per second on detected battery power. |
 | Automation | Global and RGB profiles, AC or battery mode switching, optional resume restoration, tray controls and logon startup. |
 
-**Keep Acer Control Center closed** is off for new settings. Existing preferences are preserved. When explicitly enabled it can terminate the CC40.exe UI process while the device is ready and a profile has applied successfully. This does not remove OEM services or drivers. Avoid competing changes from two control centers.
+**Keep Acer Control Center closed** is off for new settings. Existing preferences are preserved. When explicitly enabled it can terminate the CC40.exe UI process while the device is ready and a profile has applied successfully. This does not remove OEM services or drivers. The guard pauses when cooling is unconfirmed or Turbo fan is detected. Avoid competing changes from two control centers.
 
 The GPU estimate is based on active Windows display adapters. External displays may affect the result. Check the estimate against Acer software if uncertain. The app has no independent firmware readback for pending changes. Quitting NitroZone clears the session indicator, and does not cancel an accepted firmware request.
 
 ## Rebuilding after the 3.0.0 Lighting error
 
-Extract 3.1.0 into a fresh folder. If the previous build already installed all dependencies, run `build.bat` again. It runs the 82 device-free tests and the Qt UI check before packaging. To run only the UI check from PowerShell, use `python scripts\check_demo.py`. Keep the existing Windows fonts and Python installation. The check needs no manual font downloads.
+Use the patched 3.1.4 source folder. If the previous build already installed all dependencies, run `build.bat` again. It runs the device-free tests and the Qt UI check before packaging. To run only the UI check from PowerShell, use `python scripts\check_demo.py`. Keep the existing Windows fonts and Python installation. The check needs no manual font downloads.
 
 ## Optional Windows build
 
@@ -176,4 +203,4 @@ Run `build.bat` to install build dependencies, test the source and package `dist
 
 Run `install.bat` only when ready to replace the installed build. It installs under Program Files, registers the logon task, creates the Start Menu shortcut and starts the real app. `uninstall.bat` removes the installation and scheduled task while retaining user settings. Frozen application errors are logged in `%APPDATA%\nitro\error.log`.
 
-The simulator also runs with a compatible Qt desktop on Linux. Real Linux hardware controls remain outside this release.
+Support is limited to Windows x64 and the Acer Nitro AN516-74G1. Keep OEM libraries, private reports and captures out of public releases.

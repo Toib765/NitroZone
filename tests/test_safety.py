@@ -27,11 +27,13 @@ class RecordingDriver(n.DryRun):
     def get_buffer(self, cmd):
         self.events.append(('read', cmd))
         self.ready = self.available
-        return (12 if self.available else -1), bytes(64)
+        return super().get_buffer(cmd) if self.available else (-1, bytes(64))
 
     def set(self, cmd, data):
         self.events.append(('set', cmd, bytes(data)))
-        return bytes(data) != self.fail_set
+        if bytes(data) == self.fail_set:
+            return False
+        return super().set(cmd, data)
 
     def ex(self, data, quiet=False):
         self.events.append(('ex', data[0], bytes(data)))
@@ -79,15 +81,61 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(n.apply_snapshot(h, n.default_snapshot(), wait=False))
         self.assertEqual([e[0] for e in h.events if e[0] != 'read'], ['set'])
 
-    def test_turbo_preserved_for_auto_and_max(self):
-        for fan, val in [('auto', 0), ('max', 1)]:
+    def test_only_three_power_modes_and_no_unverified_turbo_writes(self):
+        h = RecordingDriver()
+        self.assertEqual(set(n.ALL_MODES), {"quiet", "ent", "perf"})
+        self.assertEqual(n.ID_TO_MODE, {2: "perf", 3: "ent", 4: "quiet"})
+        self.assertFalse(n.set_mode(h, "turbo"))
+        for fan in n.VALID_FANS:
+            self.assertFalse(n.set_fan(h, fan, "turbo"))
+        for mode in n.ALL_MODES:
+            for key in ("turbo", "turbo_fan"):
+                self.assertFalse(n.set_fan(h, key, mode))
+                snap = n.default_snapshot(mode, key)
+                for skip in (True, False):
+                    self.assertFalse(n.apply_snapshot(h, snap, wait=False, skip_mode=skip))
+        self.assertEqual(h.events, [])
+
+    def test_legacy_turbo_is_preserved_inert_on_disk(self):
+        for field in ("ac_mode", "battery_mode"):
+            state = n.default_state()
+            state["settings"].update(auto_power=True, **{field: "turbo"})
+            state["profiles"]["Gaming"].update(mode="turbo", fan="max")
+            state["last_state"].update(mode="turbo", fan="auto")
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "state.json"
+                path.write_text(json.dumps(state), encoding="utf-8")
+                loaded = n.load_state(path)
+                self.assertFalse(loaded["settings"]["auto_power"])
+                self.assertIn(loaded["settings"][field], n.ALL_MODES)
+                self.assertEqual(loaded["profiles"]["Gaming"], state["profiles"]["Gaming"])
+                self.assertEqual(loaded["last_state"], state["last_state"])
+                n.save_state(loaded, path)
+                self.assertEqual(n.load_state(path), loaded)
+                h = RecordingDriver()
+                for snap in (loaded["last_state"], loaded["profiles"]["Gaming"]):
+                    self.assertFalse(n.apply_snapshot(h, snap, wait=False))
+                self.assertFalse(h.events)
+
+    def test_automatic_power_paused_for_old_selection_even_with_valid_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            state = n.default_state()
+            state["settings"].update(auto_power=True, ac_mode="turbo")
+            path.write_text(json.dumps(state), encoding="utf-8")
+            self.assertFalse(n.load_state(path)["settings"]["auto_power"])
+
+    def test_performance_fans_keep_performance_without_legacy_turbo(self):
+        for fan, value in (("auto", 0), ("max", 1)):
             h = RecordingDriver()
-            self.assertTrue(n.set_fan(h, fan, 'turbo'))
-            self.assertEqual([e[2] for e in h.events if e[0] == 'set'],
-                             [bytes([0x42, 0, 0, 0x19]), bytes([val, 0, 0, 1])])
+            self.assertTrue(n.set_mode(h, "perf"))
+            h.events.clear()
+            self.assertTrue(n.set_fan(h, fan, "perf"))
+            self.assertEqual([e[2] for e in h.events if e[0] == "set"],
+                             [bytes([2, 0, 0, 0x19]), bytes([value, 0, 0, 1])])
 
     def test_invalid_mode_fan_combinations(self):
-        for mode, fan in [('turbo','custom'), ('quiet','custom'), ('perf','noiseless')]:
+        for mode, fan in [('quiet','custom'), ('perf','noiseless')]:
             h = RecordingDriver()
             self.assertFalse(n.set_fan(h, fan, mode)); self.assertEqual(h.events, [])
             snap = n.default_snapshot(mode, fan)
@@ -128,7 +176,15 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(n.AppSettingsError): h.read_appset(1,1)
         h.d.ReadAppSettings.return_value = 4096; self.assertEqual(h.read_appset(1,1), bytes(1))
         h.d.GetDCHU_Data_Buffer.return_value = -1; h.get_buffer(0x0C); self.assertFalse(h.ready)
-        h.d.GetDCHU_Data_Buffer.return_value = 12; h.get_buffer(0x0C); self.assertTrue(h.ready)
+        h.d.GetDCHU_Data_Buffer.return_value = 12
+        h.get_buffer(0x0C)
+        self.assertFalse(h.ready, "An all-zero response must not enable writes")
+        def status(cmd, out):
+            out[26] = 2
+            return 12
+        h.d.GetDCHU_Data_Buffer.side_effect = status
+        h.get_buffer(0x0C)
+        self.assertTrue(h.ready)
         self.assertEqual(len(h.d.GetDCHU_Data_Buffer.call_args.args[1]), 1024)
         h.d.SetDCHU_DataEx.return_value = 4; self.assertTrue(h.ex(bytes(256))[0])
         self.assertEqual(len(h.d.SetDCHU_DataEx.call_args.args[3]), 1024)
@@ -141,19 +197,28 @@ class SafetyTests(unittest.TestCase):
 
     def test_mode_and_fan_operations_are_serialized(self):
         class SlowDriver(RecordingDriver):
+            def get_buffer(self, cmd):
+                self.events.append((threading.current_thread().name, 'read'))
+                return n.DryRun.get_buffer(self, cmd)
             def set(self, cmd, data):
                 self.events.append((threading.current_thread().name, 'set'))
                 time.sleep(.003)
-                return True
+                return n.DryRun.set(self, cmd, data)
             def appset(self, group, key, value):
                 self.events.append((threading.current_thread().name, 'app'))
                 time.sleep(.001)
-                return True
+                return n.DryRun.appset(self, group, key, value)
         h = SlowDriver(); barrier = threading.Barrier(2)
-        def run(fn): barrier.wait(); fn()
+        self.assertTrue(n.set_mode(h, 'perf'))
+        h.events.clear()
+        results = []
+        def run(fn):
+            barrier.wait()
+            results.append(fn())
         a = threading.Thread(name='mode', target=run, args=(lambda: n.set_mode(h,'perf'),))
         b = threading.Thread(name='fan', target=run, args=(lambda: n.set_fan(h,'auto','perf'),))
         a.start(); b.start(); a.join(); b.join()
+        self.assertEqual(results, [True, True])
         tags = [e[0] for e in h.events]
         self.assertEqual(sum(a != b for a,b in zip(tags,tags[1:])), 1)
 

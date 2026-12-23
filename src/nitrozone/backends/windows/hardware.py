@@ -3,6 +3,7 @@
 import threading
 import time
 from .protocol import (
+    AppSettingsError,
     LOCK,
     serialized,
     write_appsettings,
@@ -14,8 +15,10 @@ from .protocol import (
     calibrate_rgb_tuple,
     led_block,
 )
-from .cooling import set_mode, set_fan as set_fan, apply_fan
+from .cooling import apply_mode, set_mode as set_mode, set_fan as set_fan, apply_fan
+from .cooling_state import raw_status
 from .fade import start_fade
+from nitrozone.modes import needs_review, LEGACY_NOTE, fan_available
 from nitrozone.effects.lid import static_logo
 from .sensors import status as status
 
@@ -39,7 +42,16 @@ def set_boot_effect(h, on):
 # ---------------------------------------------------------------- Lighting & Smooth Fade
 @serialized
 def send_led(
-    h, effect, speed, level, zones_hex, logo_hex, white_balance=True, cancel_existing_fade=True, update_appset=True
+    h,
+    effect,
+    speed,
+    level,
+    zones_hex,
+    logo_hex,
+    white_balance=True,
+    cancel_existing_fade=True,
+    update_appset=True,
+    on_sync_error=None,
 ):
     if cancel_existing_fade:
         cancel_fade()
@@ -58,7 +70,12 @@ def send_led(
                 entries.append((2, 32, EFFECT_UI[effect]))
             entries.extend((2, k, c) for k, c in zip(ZONE_KEYS, zones))
             entries.append((2, LOGO_KEY, logo))
-        ok = write_appsettings(h, *entries)
+        try:
+            ok = write_appsettings(h, *entries)
+        except OSError:
+            ok = False
+        if not ok and on_sync_error:
+            on_sync_error()
     if update_appset:
         print(f"led {effect} speed={speed} bright={level} wb={int(white_balance)} {'OK' if ok else 'FAILED'}")
     return ok
@@ -81,6 +98,7 @@ def smooth_fade_led(
     worker=None,
     on_error=None,
     on_done=None,
+    on_sync_error=None,
 ):
     gen = cancel_fade()
     final = dict(
@@ -91,6 +109,7 @@ def smooth_fade_led(
         logo_hex=to_logo,
         white_balance=white_balance,
         cancel_existing_fade=False,
+        on_sync_error=on_sync_error,
         update_appset=update_appset,
     )
     if effect != "static" and from_level > 0 and to_level > 0:
@@ -126,6 +145,11 @@ def charge_get(h):
     if not ok:
         print("charge limit read FAILED (BIOS not ready)")
         return None
+    # Reject empty replies and unknown encodings. The captured full-charge
+    # response is 00 5f 64. Never interpret a zero-filled buffer as Full.
+    if len(out) < 3 or out[0] not in (0, 1) or not (40 <= out[1] <= 95 and out[1] < out[2] <= 100):
+        print("Charge limit response unrecognised")
+        return None
     res = {"on": bool(out[0]), "start": int(out[1]), "stop": int(out[2])}
     print(f"charge limit {'ON' if res['on'] else 'OFF'}: {res['start']}%-{res['stop']}%")
     return res
@@ -158,9 +182,9 @@ def set_gpu_mux(h, target):
 
 def get_kbd_locks(h):
     raw = h.read_appset(1, 36, 3)
-    b36 = raw[0] if raw[0] in (1, 2) else 2
-    b37 = raw[1] if raw[1] in (1, 2) else 1
-    b38 = raw[2] if raw[2] in (1, 2) else 2
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != 3 or any(b not in (1, 2) for b in raw):
+        raise AppSettingsError("Invalid keyboard switch values")
+    b36, b37, b38 = raw
     return {
         "fn_lock": (b36 == 2),
         "win_lock": (b37 == 2),
@@ -210,7 +234,7 @@ def wait_ready(h, wait=True, stop_event=None):
     for attempt in range(45 if wait else 1):
         if stop_event is not None and stop_event.is_set():
             return False
-        if h.get_buffer(0x0C)[0] == 12:
+        if raw_status(h) is not None:
             return True
         if wait and attempt < 44:
             if stop_event is not None:
@@ -222,30 +246,43 @@ def wait_ready(h, wait=True, stop_event=None):
     return False
 
 
-def apply_snapshot(h, snap, wait=True, skip_mode=False, stop_event=None, on_cooling=None):
-    # Never hold the hardware lock while waiting up to 45 seconds for readiness.
-    if not wait_ready(h, wait, stop_event):
+def apply_snapshot(h, snap, wait=True, skip_mode=False, stop_event=None, on_cooling=None, on_result=None):
+    mode, fan = snap.get("mode"), snap.get("fan")
+    if needs_review(mode, fan):
+        print(LEGACY_NOTE)
+        return False
+    if not skip_mode and mode and fan not in (None, "default", "unknown") and not fan_available(mode, fan):
+        return False
+    # The cooling guard already obtains a fresh reply under the lock.
+    # Keep the optional long wait outside the transaction.
+    if wait and not wait_ready(h, True, stop_event):
         return False
     with LOCK:
-        if (stop_event is not None and stop_event.is_set()) or not wait_ready(h, False):
+        if stop_event is not None and stop_event.is_set():
             return False
-        if not skip_mode and snap.get("mode"):
-            if not set_mode(h, snap["mode"]):
+        if skip_mode or not mode:
+            if not wait_ready(h, False, stop_event):
+                return False
+        else:
+            result = apply_mode(h, mode, stop_event=stop_event)
+            if on_result:
+                on_result(mode, "auto", result)
+            if not result.ok:
+                print(result.message)
                 return False
             if on_cooling:
-                on_cooling(snap["mode"], "auto")
-            time.sleep(0.2)
+                on_cooling(mode, "auto")
             if stop_event is not None and stop_event.is_set():
                 return False
-            fan = snap.get("fan")
             if fan and fan not in ("auto", "default", "unknown"):
-                result = apply_fan(h, fan, snap["mode"])
-                if on_cooling:
-                    on_cooling(snap["mode"], result.actual)
+                result = apply_fan(h, fan, mode, stop_event=stop_event)
+                if on_result:
+                    on_result(mode, fan, result)
                 if not result.ok:
                     print(result.message)
                     return False
-                time.sleep(0.15)
+                if on_cooling:
+                    on_cooling(mode, fan)
         if stop_event is not None and stop_event.is_set():
             return False
         led = snap.get("led")

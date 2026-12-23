@@ -17,3 +17,7 @@ __pycache__/
 !README.md
 !docs/*.md
 .ruff_cache/
+
+# Local diagnostic data
+nitro-*.json
+dchu_log_*.txt

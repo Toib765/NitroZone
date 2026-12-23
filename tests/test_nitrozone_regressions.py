@@ -29,16 +29,18 @@ def load_core():
     mocks.update({key: Mock() for key in ("pyaudiowpatch", "PIL", "numpy")})
     mocks["PySide6.QtCore"].QObject = object
     mocks["PySide6.QtWidgets"].QMainWindow = object
-    mocks["nitro_widgets"].MODE_META = {k: (k, "", "", "") for k in ("quiet", "ent", "perf", "turbo")}
+    mocks["nitro_widgets"].MODE_META = {k: (k, "", "", "") for k in ("quiet", "ent", "perf")}
     module = "nitro_core" if (src / "nitro_core.py").exists() else "nitro_tray"
     with patch.object(sys, "path", [str(src), *sys.path]), patch.dict(sys.modules, mocks):
         api = importlib.import_module("nitroctl")
         with patch.object(api, "find_dll", return_value="mock"):
             controller = importlib.import_module(module).NitroCore
-        return api, controller, importlib.import_module("nitro_fx")
+        # The standalone runner drops the temporary source path after this block.
+        telemetry = importlib.import_module("nitrozone.services.telemetry")
+        return api, controller, importlib.import_module("nitro_fx"), telemetry.Telemetry
 
 
-n, NitroCore, effects = load_core()
+n, NitroCore, effects, Telemetry = load_core()
 
 
 class BehaviourTests(unittest.TestCase):
@@ -48,6 +50,9 @@ class BehaviourTests(unittest.TestCase):
         c.store = n.default_state()
         c.bridge, c.toast, c.kbd_mon = Mock(), Mock(), Mock()
         c.fx, c.h = None, n.DryRun()
+        c.telemetry = Telemetry(lambda: n.status(c.h))
+        c.cooling = n.status(c.h)["cooling"]
+        c.view = SimpleNamespace(connected=True)
         c.schedule_save = Mock()
         c._action_lock = threading.RLock()
         c._hardware_applied = True
@@ -100,27 +105,30 @@ class BehaviourTests(unittest.TestCase):
     def test_turbo_max_never_sends_performance(self):
         h = self.c.h
         h.set = Mock(return_value=True)
-        self.assertTrue(n.set_fan(h, "max", "turbo"))
+        self.assertFalse(n.set_fan(h, "max", "turbo"))
+        h.set.assert_not_called()
         self.assertNotIn(bytes([2, 0, 0, 0x19]), [call.args[1] for call in h.set.call_args_list])
 
     def test_rejected_fan_table_never_publishes_custom(self):
         h = self.c.h
+        self.assertTrue(n.set_mode(h, "perf"))
         h.ex = Mock(return_value=(False, bytes(64)))
         self.assertFalse(n.set_fan(h, "custom", "perf"))
+        h.ex.assert_called_once()
         self.assertNotEqual(h.read_appset(4, 5), bytes([6]))
 
     def test_auto_recovery_is_reflected_in_the_ui(self):
         c = self.c
         c._ls().update(mode="perf", fan="max")
         c.h.ex = Mock(return_value=(False, bytes(64)))
-        c.h.set = Mock(return_value=True)
+        self.assertTrue(n.set_mode(c.h, "perf"))
+        self.assertTrue(n.set_fan(c.h, "max", "perf"))
+        c.cooling = n.status(c.h)["cooling"]
+        c.h.set = Mock(wraps=c.h.set)
         self.assertFalse(c.set_fan_mode("custom", notify=False)[0])
-        if any(call.args[1] == bytes([0, 0, 0, 1]) for call in c.h.set.call_args_list):
-            self.assertIn(c._ls()["fan"], ("auto", "unknown", None),
-                          "Successful Auto fallback left the UI on the old fan setting.")
-        else:
-            self.assertIn(c._ls()["fan"], ("unknown", None),
-                          "Custom was enabled but its table failed. The final state is uncertain.")
+        c.h.set.assert_called_with(0x79, bytes([0, 0, 0, 1]))
+        self.assertEqual(c.cooling.fan, "auto")
+        self.assertEqual(c._ls()["fan"], "max", "Do not replace a saved choice on rejection.")
 
     def test_live_preset_restarts_the_saved_effect(self):
         c = self.c
@@ -141,11 +149,11 @@ class BehaviourTests(unittest.TestCase):
     def test_hotkey_change_clears_incompatible_fan(self):
         c = self.c
         c._ls().update(mode="ent", fan="noiseless")
-        c.h.appset(1, 1, 4)  # Quiet mode reported by the mock.
+        self.assertTrue(n.set_mode(c.h, "quiet"))
         c.sync_led_from_hw = Mock(return_value=False)
         self.simulate(1)
-        self.assertEqual(c._ls()["mode"], "quiet")
-        self.assertNotEqual(c._ls()["fan"], "noiseless", "Noiseless is only supported in Entertainment.")
+        self.assertEqual((c.cooling.mode, c.cooling.fan), ("quiet", "auto"))
+        self.assertEqual(c._ls()["fan"], "noiseless", "An external event must not rewrite a preference.")
 
     def test_clock_correction_is_not_resume(self):
         c = self.c

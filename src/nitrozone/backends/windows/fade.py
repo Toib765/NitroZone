@@ -16,16 +16,29 @@ def start_fade(h, send, valid, before, after, final, steps, step_delay, white_ba
     def tick(index):
         if not valid():
             return
-        if index >= steps:
-            if on_done:
-                on_done()
-            if not send(h, **final) and on_error:
+        final_frame = index >= steps
+        try:
+            if final_frame:
+                accepted = send(h, **final)
+            else:
+                k = index / steps
+                k = k * k * (3 - 2 * k)
+                cols = [tuple(round(a + (b - a) * k) for a, b in zip(c1, c2)) for c1, c2 in zip(start, end)]
+                accepted = h.send_zones_fast(
+                    *cols, brightness_idx=brightness, white_balance=white_balance, force=True
+                )
+        except OSError:
+            accepted = False
+        if not valid():
+            return
+        if not accepted:
+            if on_error:
                 on_error()
             return
-        k = index / steps
-        k = k * k * (3 - 2 * k)
-        cols = [tuple(round(a + (b - a) * k) for a, b in zip(c1, c2)) for c1, c2 in zip(start, end)]
-        h.send_zones_fast(*cols, brightness_idx=brightness, white_balance=white_balance, force=True)
+        if final_frame:
+            if on_done:
+                on_done()
+            return
         if worker:
             worker.submit(tick, index + 1, key="fade", delay=step_delay)
         else:

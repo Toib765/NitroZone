@@ -11,7 +11,9 @@ from nitrozone.services.worker import HardwareWorker, on_worker
 from nitrozone.services.telemetry import Telemetry
 from nitrozone.services.background import BackgroundMixin
 from nitrozone.storage.state import load_with_backup
+from .cooling import CoolingActions
 from .devices import DeviceActions
+from .switches import SwitchActions, LOCK_NAMES
 from .lighting import LightingMixin
 from .calibration import CalibrationMixin
 from .lid import LidMixin
@@ -19,7 +21,9 @@ from .profiles import ProfilesMixin
 from .view import ViewState, charge_window
 
 
-class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, ProfilesMixin, BackgroundMixin):
+class NitroCore(
+    CoolingActions, DeviceActions, SwitchActions, LightingMixin, LidMixin, CalibrationMixin, ProfilesMixin, BackgroundMixin
+):
     def __init__(self, dll_path, bridge, start_hidden=False, *, demo=False):
         self.demo = demo
         self.dll_path = dll_path
@@ -43,9 +47,8 @@ class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, Profil
         self.history = []
         self.charge_state = None
         self.pending_mux = None
-        self.kbd_locks = {"fn_lock": True, "win_lock": False, "swap_win_fn": False}
-        self.camera_on = True
-        self.quiet_hz = False
+        self.kbd_locks = dict.fromkeys(LOCK_NAMES)
+        self.camera_on = self.quiet_hz = None
         self.fx_status = "Hardware: Static"
         self._last_led_sent = self._current_led_state()
         self.telemetry = Telemetry(lambda: n.status(self.h))
@@ -61,6 +64,8 @@ class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, Profil
     def _open_device(self):
         if self.demo:
             self.h = DemoDevice()
+            self._read_switches()
+            self.cooling = n.status(self.h)["cooling"]
             # A four-color reference for comparing the AN516-74G1 preview
             # against the physical deck. Only the in-memory demo gets this preset.
             self.store["rgb_presets"]["Nitro Wave"] = n.default_led(
@@ -111,7 +116,11 @@ class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, Profil
         def execute():
             if self.stop_evt.is_set():
                 return
-            if self.calibration_id and fn not in (self.test_zone, self.finish_calibration):
+            # A queued cooling command can itself probe and re-enable the
+            # transport. Keep stale UI clicks out of the wake sequence.
+            if self._wake_pending and fn in (self.set_power_mode, self.set_fan_mode, self.apply_global_profile):
+                return False
+            if self.calibration_id and fn not in (self.test_zone, self.finish_calibration, self.resume):
                 return False
             result = fn(*args, **kwargs)
             if isinstance(result, tuple) and not result[0] and result[1]:
@@ -136,11 +145,6 @@ class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, Profil
             "logo": led["logo"],
             "level": int(led["brightness"]) if led.get("on", True) else 0,
         }
-
-    def _remember_cooling(self, mode, fan):
-        self._ls().update(mode=mode, fan=fan)
-        self.telemetry.invalidate()
-        self.schedule_save()
 
     def schedule_save(self):
         if not self.demo and not self._stopped:
@@ -175,7 +179,7 @@ class NitroCore(DeviceActions, LightingMixin, LidMixin, CalibrationMixin, Profil
             self._sync_lid_timer()
 
     def _finish(self):
-        n.cancel_fade()
+        self._end_fade()
         try:
             if self.calibration_id:
                 self.finish_calibration(self.calibration_id)

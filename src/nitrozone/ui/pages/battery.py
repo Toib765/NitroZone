@@ -101,7 +101,7 @@ class BatteryMixin:
         self.battery_bar.setVisible(percent is not None)
         overview = source if percent is None else f"{source} · Battery {percent}%"
         self.source_label.setText(
-            {"linux": "CachyOS · Read only", "offline": "Hardware unavailable"}.get(self.preview, overview)
+            {"offline": "Hardware unavailable"}.get(self.preview, overview)
         )
 
     def validate_limit(self):
@@ -128,12 +128,15 @@ class BatteryMixin:
                     cb.addItem(f"{value}%", value)
                 cb.setCurrentIndex(cb.findData(value))
         self.validate_limit()
-        state = "Unavailable"
+        state = "Unconfirmed" if writable else "Unavailable"
         if ch and writable:
             state = f"{ch['start']}% – {ch['stop']}%" if ch["what"] == "limit" else "Full charge (100%)"
         self.charge_badge.setText(state)
+        self.charge_badge.setStyleSheet("" if ch and writable else "color: #ffc277;")
         self.limit_summary.setText(state)
         self.sw_auto_pow.setChecked(bool(cfg.get("auto_power")))
         self.sw_quiet_hz.setChecked(bool(c.quiet_hz))
+        self.sw_quiet_hz.setEnabled(c.quiet_hz is not None)
+        self.sw_quiet_hz.setToolTip("Unavailable. Reopen Battery to check again." if c.quiet_hz is None else "")
         self.cb_ac_mode.setCurrentIndex(self.cb_ac_mode.findData(cfg.get("ac_mode", "ent")))
         self.cb_bat_mode.setCurrentIndex(self.cb_bat_mode.findData(cfg.get("battery_mode", "quiet")))

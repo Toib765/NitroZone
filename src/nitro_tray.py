@@ -62,7 +62,20 @@ def main():
         "--demo", action="store_true", help="Run a simulated session without hardware or saved changes"
     )
     parser.add_argument("--minimized", action="store_true", help="Start in the Windows system tray")
+    parser.add_argument("--observe", nargs="?", const="idle", metavar="STUDY",
+                        help="Source console only. Run the standalone Windows observer instead of opening the app.")
     args = parser.parse_args()
+    if args.observe is not None:
+        if args.demo or args.minimized:
+            parser.error("Run --observe by itself.")
+        if getattr(sys, "frozen", False) or sys.stdin is None:
+            if os.name == "nt":
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, "Run nitro_observe.py in a Python console.", "NitroZone", 0)
+            return 2
+        # No Qt, log redirection, profile load, startup/wake handler or hardware controller.
+        from nitro_observe import main as observe
+        return observe(["--study", args.observe])
     if args.demo:
         return _run(True, False)
     if os.name != "nt":
