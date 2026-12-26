@@ -11,7 +11,7 @@ Control power modes, fans, four-zone RGB lighting and battery charging on the **
 Keep Acer Control Center and its DCHU driver installed. You can use the installer without setting up Python or Git.
 
 1. Open [Releases](https://github.com/Toib765/NitroZone/releases) and expand **Assets**. Download the file ending in `-windows-x64-setup.exe` and its matching `.sha256` file. Skip the source archives.
-2. [Verify the checksum](docs/RELEASING.md#verify-a-download), then run Setup. The test build is unsigned and asks for administrator access.
+2.  then run Setup. The test build is unsigned and asks for administrator access.
 3. Open **NitroZone** from Start. Choose **Try demo** to explore without changing your laptop’s settings. Review the cooling settings before enabling hardware controls.
 
 <p align="center">
